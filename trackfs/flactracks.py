@@ -7,25 +7,26 @@
 # See https://github.com/andresch/trackfs for details.
 #
 
+# Keep typing aliases compatible with the supported Python 3.8 runtime.
+# ruff: noqa: UP006, UP007, UP035, UP045
+import logging
 import os
 import shlex
 import time
 import wave
-import psutil
-
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from math import trunc
+from subprocess import DEVNULL, PIPE, Popen, run
 from tempfile import mkstemp
-from subprocess import DEVNULL, run
-from concurrent.futures import ThreadPoolExecutor
-from typing import Tuple, Dict, Optional, Union
 from threading import RLock, Thread
+from typing import Dict, Optional, Tuple, Union
+
+import psutil
 
 from . import albuminfo
-from .fusepath import FusePath
 from .cuesheet import Track
-
-import logging
+from .fusepath import FusePath
 
 FilePath = Union[str, os.PathLike]
 
@@ -75,23 +76,19 @@ class TrackManager:
             self.registry[key] = TrackInfo(track_file)
 
         def cleanup():
-            still_in_use = True
-            while still_in_use:
+            while True:
                 with self.rwlock:
                     info = self.registry.get(key)
-                if info is None:
-                    return
-                if info.ref_count <= 0 and (time.time() - info.last_accessed > self.temp_file_ttl):
-                    still_in_use = False
-                else:
-                    time.sleep(self.temp_file_ttl / 2)
-            log.debug(f'delete track "{key}"')
-            with self.rwlock:
-                self.registry.pop(key, None)
-            try:
-                os.remove(info.temp_file_path)
-            except FileNotFoundError:
-                pass
+                    if info is None:
+                        return
+                    if info.ref_count <= 0 and (time.time() - info.last_accessed > self.temp_file_ttl):
+                        # Check and remove atomically: a reopen must not acquire
+                        # a reference between the expiry check and deletion.
+                        log.debug(f'delete track "{key}"')
+                        self.registry.pop(key, None)
+                        self._remove_temp_file(info.temp_file_path)
+                        return
+                time.sleep(self.temp_file_ttl / 2)
 
         Thread(target=cleanup, daemon=True).start()
 
@@ -142,7 +139,8 @@ class TrackManager:
     def _tag_as_flac_arg(tag_name, tag_value):
         # for whatever weird reason quote has a problem with some values if
         # not casted into str before
-        return f"--tag={shlex.quote(str(tag_name))}={shlex.quote(str(tag_value))}"
+        # embedded tag were found to contain leading/trailing whitespace, so we strip them here too
+        return f"--tag={shlex.quote(str(tag_name).strip())}={shlex.quote(str(tag_value).strip())}"
 
     @staticmethod
     def track_tags_as_flac_args(album_info, num):
@@ -152,7 +150,7 @@ class TrackManager:
         return ' '.join([TrackManager._tag_as_flac_arg(k, v) for k, vs in tags.items() for v in vs])
 
     @staticmethod
-    def _new_temp_filename() -> FilePath:
+    def _new_temp_filename() -> str:
         (fh, temp_file) = mkstemp()
         # we don't want to process the file in python; just want a unique filename
         # that we let flac write the track into
@@ -161,126 +159,106 @@ class TrackManager:
         return temp_file
 
     @staticmethod
+    def _remove_temp_file(path: FilePath) -> None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            log.debug(f'temporary file already removed: "{path}"')
+
+    @staticmethod
     def _find_album_art(fp: FusePath) -> Optional[FilePath]:
         for fn in [
             fp.source_root+".jpg",
             os.path.join(os.path.dirname(fp.source_root), 'folder.jpg')
         ]:
-            if os.path.exists(fn): return fn
+            if os.path.exists(fn):
+                return fn
         return None
 
     def _extract_flac_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
-        """creates a real file for a given virtual track file
-
-        extracts the track from the underlying FLAC+CUE file into
-        a temporary file and then opens the temporary file"""
+        """Extract and encode a track without interpreting filenames as shell code."""
         log.info(f'open track "{path}"')
-
-        track_file = self._new_temp_filename()
-
-        # extract picture from flac if available
-        picture_file = self._new_temp_filename()
-        metaflac_cmd = f'metaflac --export-picture-to="{picture_file}" "{fp.source}"'
-        log.debug(f'extracting picture with command: "{metaflac_cmd}"')
-        rc = run(metaflac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        picture_arg = ""
-        if rc == 0:
-            # The temporary file has no extension, so flac 1.5.0 cannot infer
-            # its MIME type from the path. Pass the MIME type from the source
-            # FLAC explicitly using flac's pipe-delimited picture syntax.
-            pictures = getattr(album_info.meta, "pictures", [])
-            picture = pictures[0] if pictures else None
-            if picture is not None:
-                picture_info = (
-                    f"{picture.width}x{picture.height}x{picture.depth}/{picture.colors}"
-                )
-                picture_arg = (
-                    f' --picture="|{picture.mime}|{picture.desc}|'
-                    f'{picture_info}|{picture_file}"'
-                )
-            else:
-                log.warning(f'could not determine embedded picture MIME type for "{fp.source}"')
-        else:
-            local_album_art = self._find_album_art(fp)
-            if local_album_art:
-                picture_arg = f' --picture="{local_album_art}"'
-
         track = album_info.track(fp.num)
-        #  flac1.5.0に最適化
-        #  decodeに" --cue=[#.#][-[#.#]] " //Set the beginning and ending cuepoints to decodeを利用したい
-        #  encodeにマルチスレッド機能を仮実装 " -j XX "
-        #  論理コアをpsutilで取得して使っている。
-        flac_cmd = (
-            f'flac -dscF --skip={track.start.flac_time()}'
-            f'  --until={track.end.flac_time()} "{fp.source}" '
-            f'| flac -sf0j {cpu_cores}'
-            f'  {self.track_tags_as_flac_args(album_info,fp.num)}{picture_arg} -o {track_file} -'
-        )
-        log.debug(f'extracting track with command: "{flac_cmd}"')
-        rc = run(flac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        os.remove(picture_file)
-        with self.rwlock:
-            if rc != 0:
-                err_msg = f'failed to extract track #{fp.num} from file "{fp.source}"'
-                log.error(err_msg)
-                os.remove(track_file)
-                del self[path]
-                raise FlacSplitException(err_msg)
+        if track is None or track.start is None or track.end is None:
+            raise FlacSplitException(f'missing track or timestamps for "{path}"')
+        track_file = self._new_temp_filename()
+        picture_file = None
+        try:
+            picture_file = self._new_temp_filename()
+            metaflac_cmd = ['metaflac', f'--export-picture-to={picture_file}', fp.source]
+            rc = run(metaflac_cmd, stdout=None, stderr=DEVNULL).returncode
+            picture_args = []
+            if rc == 0:
+                # FLAC 1.5.0 cannot infer a MIME type from a temporary filename.
+                pictures = getattr(album_info.meta, 'pictures', [])
+                picture = pictures[0] if pictures else None
+                if picture is not None:
+                    dimensions = f'{picture.width}x{picture.height}x{picture.depth}/{picture.colors}'
+                    picture_args = [f'--picture=|{picture.mime}|{picture.desc}|{dimensions}|{picture_file}']
+                else:
+                    log.warning(f'could not determine embedded picture MIME type for "{fp.source}"')
             else:
-                self._add(path, track_file)
+                local_art = self._find_album_art(fp)
+                if local_art:
+                    picture_args = [f'--picture={local_art}']
 
-        return track_file
+            decode_cmd = ['flac', '-dscF', f'--skip={track.start.flac_time()}', f'--until={track.end.flac_time()}', fp.source]
+            encode_cmd = ['flac', '-sf0j', cpu_cores, *shlex.split(self.track_tags_as_flac_args(album_info, fp.num)), *picture_args, '-o', track_file, '-']
+            log.debug(f'extracting track with commands: {decode_cmd!r} | {encode_cmd!r}')
+            with Popen(decode_cmd, stdout=PIPE, stderr=DEVNULL) as decoder:
+                assert decoder.stdout is not None
+                try:
+                    encoded = run(encode_cmd, stdin=decoder.stdout, stdout=None, stderr=DEVNULL)
+                finally:
+                    # Closing our copy also prevents a blocked decoder if encoding fails.
+                    decoder.stdout.close()
+                decode_rc = decoder.wait()
+            if encoded.returncode != 0 or decode_rc != 0:
+                raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+            self._add(path, track_file)
+            return track_file
+        except Exception:
+            self._remove_temp_file(track_file)
+            raise
+        finally:
+            if picture_file is not None:
+                self._remove_temp_file(picture_file)
 
     def _extract_wave_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
-        """creates a real file for a given virtual track file
-
-        extracts the track from the underlying WAVE  file and associated CUE-Sheet into
-        a temporary file and then opens the temporary file"""
+        """Extract WAVE frames, encode them, and always remove the intermediate file."""
         log.info(f'open track "{path}"')
-
-        track_file = self._new_temp_filename()
-
         track = album_info.track(fp.num)
+        if track is None or track.start is None or track.end is None:
+            raise FlacSplitException(f'missing track or timestamps for "{path}"')
+        track_file = self._new_temp_filename()
+        wave_track_file = None
+        try:
+            wave_track_file = self._new_temp_filename()
+            with wave.open(fp.source, 'r') as wav_in:
+                params = wav_in.getparams()
+                wav_in.setpos(trunc(track.start.seconds() * params.framerate))
+                nframes = trunc(track.duration.seconds() * params.framerate)
+                with wave.open(wave_track_file, 'w') as wav_out:
+                    wav_out.setparams((params.nchannels, params.sampwidth, params.framerate, nframes, params.comptype, params.compname))
+                    while nframes > 0:
+                        frames = min(nframes, 512 * 1025)
+                        wav_out.writeframes(wav_in.readframes(frames))
+                        nframes -= frames
 
-        # search for album-art in same directory
-        local_album_art = self._find_album_art(fp)
-        if local_album_art:
-            picture_arg = f' --picture="{local_album_art}"'
-        else:
-            picture_arg = ""
-
-        wave_track_file = self._new_temp_filename()
-        with wave.open(fp.source, 'r') as wav_in:
-            params = wav_in.getparams()
-            wav_in.setpos(trunc(track.start.seconds() * params.framerate))
-            nframes = trunc(track.duration.seconds() * params.framerate)
-            with wave.open(wave_track_file, 'w') as wav_out:
-                out_params = (params.nchannels, params.sampwidth, params.framerate,
-                                nframes, params.comptype, params.compname)
-                wav_out.setparams(out_params)
-                chunk_size = 512*1025
-                while nframes > 0:
-                    frames = min(nframes, chunk_size)
-                    wav_out.writeframes(wav_in.readframes(frames))
-                    nframes -= frames
-
-        flac_cmd = (
-            f'flac -sf0j {cpu_cores}'
-            f'  {self.track_tags_as_flac_args(album_info, fp.num)}{picture_arg} -o "{track_file}" "{wave_track_file}"'
-        )
-        log.debug(f'extracting track with command: "{flac_cmd}"')
-        rc = run(flac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        with self.rwlock:
-            if rc != 0:
-                err_msg = f'failed to extract track #{fp.num} from file "{fp.source}"'
-                log.error(err_msg)
-                os.remove(track_file)
-                del self[path]
-                raise FlacSplitException(err_msg)
-            else:
-                self._add(path, track_file)
-
-        return track_file
+            local_art = self._find_album_art(fp)
+            picture_args = [f'--picture={local_art}'] if local_art else []
+            flac_cmd = ['flac', '-sf0j', cpu_cores, *shlex.split(self.track_tags_as_flac_args(album_info, fp.num)), *picture_args, '-o', track_file, wave_track_file]
+            log.debug(f'extracting track with command: {flac_cmd!r}')
+            if run(flac_cmd, stdout=None, stderr=DEVNULL).returncode != 0:
+                raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+            self._add(path, track_file)
+            return track_file
+        except Exception:
+            self._remove_temp_file(track_file)
+            raise
+        finally:
+            if wave_track_file is not None:
+                self._remove_temp_file(wave_track_file)
 
     def prepare_track(self, path: FilePath, fp: FusePath) -> FilePath:
         log.info(f'prepare track "{path}"')
@@ -298,16 +276,22 @@ class TrackManager:
 
             # give other thread time to finish processing
             time.sleep(0.5)
-        album_info = albuminfo.get(fp.source)
-        audio_format = album_info.format()
-        if audio_format == 'WAVE':
-            return self._extract_wave_track(path, fp, album_info)
-        elif audio_format == 'FLAC':
-            return self._extract_flac_track(path, fp, album_info)
-        else:
-            err_msg = f'unexpected audio format "{audio_format}"; can\'t proceed'
-            log.error(err_msg)
-            raise FlacSplitException(err_msg)
+        try:
+            album_info = albuminfo.get(fp.source)
+            audio_format = album_info.format()
+            if audio_format == 'WAVE':
+                return self._extract_wave_track(path, fp, album_info)
+            elif audio_format == 'FLAC':
+                return self._extract_flac_track(path, fp, album_info)
+            else:
+                err_msg = f'unexpected audio format "{audio_format}"; can\'t proceed'
+                log.error(err_msg)
+                raise FlacSplitException(err_msg)
+        except Exception:
+            with self.rwlock:
+                if self._is_announced(path):
+                    del self[path]
+            raise
 
     def release_track(self, path: FilePath, fp: FusePath):
         log.info(f'release track "{path}"')
@@ -320,7 +304,7 @@ class TrackManager:
                     self.release_track(next_track.vpath, next_track)
 
     @staticmethod
-    def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Track or None, Track or None]:
+    def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Optional[Track], Optional[Track]]:  # noqa: UP006, UP045 - Python 3.8 compatibility
         log.info(f'checking for subsequent track of track "{num}"')
         tracks = album_info.tracks()
         if tracks is not None:
@@ -334,6 +318,8 @@ class TrackManager:
 
     def _do_check_next_track(self, path: FilePath, fp: FusePath, offset: int) -> None:
         log.info(f'_do_check_next_track: "{path}" [{offset}]')
+        if fp.num is None:
+            return
 
         album_info = albuminfo.get(fp.source)
         (track, next_track) = self._find_this_and_next_track(album_info, fp.num)
@@ -396,19 +382,11 @@ class TrackManager:
         self.preload_pool.submit(self._do_check_next_track, path, fp, offset)
 
     def estimate_track_file_size(self, path: FilePath, fp: FusePath) -> int:
-        track_info = self.get(path, None)
-        if track_info is None:
-            # Metadata clients stat a virtual track before opening it.  Raw
-            # PCM size is a poor estimate for a compressed FLAC and can make
-            # range readers request beyond the eventual file end.  Use the
-            # source FLAC's compressed size distributed by duration instead.
-            album_info = albuminfo.get(fp.source)
-            meta = album_info.meta
-            track = album_info.track(fp.num)
-            if track is None or not meta.info.length:
-                return os.stat(fp.source).st_size
-            duration_ratio = (track.end - track.start).seconds() / meta.info.length
-            return max(1, int(os.stat(fp.source).st_size * duration_ratio))
-        else:
-            # use the actual size of the track-file
-            return os.stat(track_info.temp_file_path).st_size
+        # Retain the method name for compatibility, but never estimate st_size:
+        # a size smaller than the real FLAC makes the kernel truncate reads.
+        # Hold a temporary reference while statting so TTL cleanup cannot race.
+        track_file = self.prepare_track(path, fp)
+        try:
+            return os.stat(track_file).st_size
+        finally:
+            self.release_track(path, fp)

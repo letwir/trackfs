@@ -15,7 +15,7 @@ thelp () {
     echo "
 A few shortcuts for trackfs development:
 
-tfs         run trackfs on the std mount points with --root-enabled
+tfs         run trackfs on the std mount points with --root-allowed
 pidtfs      return the pid of the current running trackfs instance
 killtfs     kill the running trackfs instance and unmount /dst
 tfshelp     prints this info
@@ -32,9 +32,9 @@ realias () {
     alias "${1}"="${2}"
 }
 
-realias tfs "/usr/bin/trackfs --root-allowed /src /dst"
+realias tfs "trackfs --root-allowed /src /dst"
 realias st "cat /work/tools.sh"
-realias lt "source /work/tools.sh"
+realias lt ". /work/tools.sh"
 
 # find pid of trackfs
 pidtfs () { 
@@ -49,12 +49,12 @@ killtfs () {
 
 pypackage () {
     local curr="${PWD}"
-    cd ~/dev
+    cd /work || return
     rm -f dist/*
-    python3 setup.py sdist bdist_wheel
+    python -m build
     # now run any arbitrary command that has been passed in
-    if [[ ${#} -gt 0 ]]; then
-        $@
+    if [ "$#" -gt 0 ]; then
+        "$@"
     fi
     cd "${curr}"
 }
@@ -63,7 +63,7 @@ realias pypubtest 'pypackage twine upload -r testpypi dist/*'
 realias pypubprod 'pypackage twine upload dist/*'
 
 realias vcat 'cat /work/VERSION'
-realias vnew  'echo "s/trackfs\\\\>=.*\$/trackfs\\\\>=$(cat /work/VERSION)/" | sed -f - -i /work/Dockerfile ; vcat'
+realias vnew 'vcat'
 realias vpatch 'echo $(awk -F "." -v OFS="." "{print \$1, \$2, \$3+1}" /work/VERSION) > /work/VERSION ; vnew'
 realias vminor 'echo $(awk -F "." -v OFS="." "{print \$1, \$2+1, 0}" /work/VERSION) > /work/VERSION ; vnew'
 realias vmajor 'echo $(awk -F "." -v OFS="." "{print \$1+1, 0, 0}" /work/VERSION) > /work/VERSION ; vnew'
