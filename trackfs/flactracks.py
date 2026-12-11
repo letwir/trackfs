@@ -18,7 +18,7 @@ from math import trunc
 from tempfile import mkstemp
 from subprocess import DEVNULL, run
 from concurrent.futures import ThreadPoolExecutor
-from typing import Tuple, Dict, Optional
+from typing import Tuple, Dict, Optional, Union
 from threading import RLock, Thread
 
 from . import albuminfo
@@ -26,6 +26,8 @@ from .fusepath import FusePath
 from .cuesheet import Track
 
 import logging
+
+FilePath = Union[str, os.PathLike]
 
 log = logging.getLogger(__name__)
 # CPU論理コア数の格納。
@@ -37,7 +39,7 @@ class FlacSplitException(Exception):
 
 @dataclass(frozen=True)
 class TrackInfo:
-    temp_file_path: os.PathLike
+    temp_file_path: FilePath
     ref_count: int = 1
     last_accessed: float = field(default_factory=time.time)
 
@@ -61,13 +63,14 @@ class TrackManager:
 
     def __init__(self) -> None:
         self.rwlock: RLock = RLock()
-        self.registry: Dict[os.PathLike, TrackInfo or None] = {}
+        self.registry: Dict[FilePath, Optional[TrackInfo]] = {}
         self.preload_pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="preload")
-        self.preloaded_next_tracks: Dict[os.PathLike, FusePath] = {}
+        self.preloaded_next_tracks: Dict[FilePath, FusePath] = {}
+        self.pending_preloads = set()
         self.preload_lead_time: int = TrackManager.DEFAULT_PRELOAD_LEAD_TIME
         self.temp_file_ttl: int = TrackManager.DEFAULT_TEMP_FILE_TTL
 
-    def _add(self, key: os.PathLike, track_file: os.PathLike) -> None:
+    def _add(self, key: FilePath, track_file: FilePath) -> None:
         with self.rwlock:
             self.registry[key] = TrackInfo(track_file)
 
@@ -92,43 +95,46 @@ class TrackManager:
 
         Thread(target=cleanup, daemon=True).start()
 
-    def _is_unregistered(self, key: os.PathLike) -> bool:
+    def _is_unregistered(self, key: FilePath) -> bool:
         """Is the track at the given key not yet registered?"""
         with self.rwlock:
             return key not in self.registry
 
-    def _announce(self, key: os.PathLike) -> None:
+    def _announce(self, key: FilePath) -> None:
         """Announce that a new track will get processed soon"""
         with self.rwlock:
             self.registry[key] = None
 
-    def _is_announced(self, key: os.PathLike) -> bool:
+    def _is_announced(self, key: FilePath) -> bool:
         """Is the track registered, but not yet processed?"""
         with self.rwlock:
             # default value "" for get ensures that we don't
             # treat unknown tracks as announced
             return self.registry.get(key, "") is None
 
-    def _is_registered(self, key: os.PathLike) -> bool:
+    def _is_registered(self, key: FilePath) -> bool:
         with self.rwlock:
             return isinstance(self.registry.get(key), TrackInfo)
 
-    def _change_usage(self, key: os.PathLike, delta: int) -> TrackInfo:
+    def _change_usage(self, key: FilePath, delta: int) -> TrackInfo:
         with self.rwlock:
-            info = self.registry[key]
+            info = self[key]
             info = TrackInfo(info.temp_file_path, info.ref_count + delta, time.time())
             self.registry[key] = info
         return info
 
-    def __getitem__(self, key: os.PathLike) -> TrackInfo:
+    def __getitem__(self, key: FilePath) -> TrackInfo:
         with self.rwlock:
-            return self.registry[key]
+            info = self.registry[key]
+            if info is None:
+                raise RuntimeError(f'track "{key}" is not ready')
+            return info
 
-    def get(self, key: os.PathLike, default: TrackInfo = None) -> TrackInfo:
+    def get(self, key: FilePath, default: Optional[TrackInfo] = None) -> Optional[TrackInfo]:
         with self.rwlock:
             return self.registry.get(key, default)
 
-    def __delitem__(self, key: os.PathLike) -> None:
+    def __delitem__(self, key: FilePath) -> None:
         with self.rwlock:
             del self.registry[key]
 
@@ -146,7 +152,7 @@ class TrackManager:
         return ' '.join([TrackManager._tag_as_flac_arg(k, v) for k, vs in tags.items() for v in vs])
 
     @staticmethod
-    def _new_temp_filename() -> os.PathLike:
+    def _new_temp_filename() -> FilePath:
         (fh, temp_file) = mkstemp()
         # we don't want to process the file in python; just want a unique filename
         # that we let flac write the track into
@@ -155,7 +161,7 @@ class TrackManager:
         return temp_file
 
     @staticmethod
-    def _find_album_art(fp: FusePath) -> Optional[os.PathLike]:
+    def _find_album_art(fp: FusePath) -> Optional[FilePath]:
         for fn in [
             fp.source_root+".jpg",
             os.path.join(os.path.dirname(fp.source_root), 'folder.jpg')
@@ -163,7 +169,7 @@ class TrackManager:
             if os.path.exists(fn): return fn
         return None
 
-    def _extract_flac_track(self, path: os.PathLike, fp: FusePath, album_info: albuminfo.AlbumInfo) -> os.PathLike:
+    def _extract_flac_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
         """creates a real file for a given virtual track file
 
         extracts the track from the underlying FLAC+CUE file into
@@ -225,7 +231,7 @@ class TrackManager:
 
         return track_file
 
-    def _extract_wave_track(self, path: os.PathLike, fp: FusePath, album_info: albuminfo.AlbumInfo) -> os.PathLike:
+    def _extract_wave_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
         """creates a real file for a given virtual track file
 
         extracts the track from the underlying WAVE  file and associated CUE-Sheet into
@@ -276,7 +282,7 @@ class TrackManager:
 
         return track_file
 
-    def prepare_track(self, path: os.PathLike, fp: FusePath) -> os.PathLike:
+    def prepare_track(self, path: FilePath, fp: FusePath) -> FilePath:
         log.info(f'prepare track "{path}"')
         assert fp.is_track
         ready_to_process = False
@@ -303,17 +309,15 @@ class TrackManager:
             log.error(err_msg)
             raise FlacSplitException(err_msg)
 
-    def release_track(self, path: os.PathLike, fp: FusePath):
+    def release_track(self, path: FilePath, fp: FusePath):
         log.info(f'release track "{path}"')
         assert fp.is_track
-        if self._change_usage(path, -1).ref_count == 0:
-            log.debug(f'check fo preloaded next track of "{path}"')
-            with self.rwlock:
-                next_track = self.preloaded_next_tracks.get(path, None)
+        with self.rwlock:
+            if self._change_usage(path, -1).ref_count == 0:
+                next_track = self.preloaded_next_tracks.pop(path, None)
                 if next_track is not None:
                     log.debug(f'release preloaded next track of "{next_track.vpath}"')
                     self.release_track(next_track.vpath, next_track)
-                    del self.preloaded_next_tracks[path]
 
     @staticmethod
     def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Track or None, Track or None]:
@@ -328,7 +332,7 @@ class TrackManager:
             log.warning('could not find any tracks')
             return None, None
 
-    def _do_check_next_track(self, path: os.PathLike, fp: FusePath, offset: int) -> None:
+    def _do_check_next_track(self, path: FilePath, fp: FusePath, offset: int) -> None:
         log.info(f'_do_check_next_track: "{path}" [{offset}]')
 
         album_info = albuminfo.get(fp.source)
@@ -337,7 +341,12 @@ class TrackManager:
             log.debug(f'got last track: "{fp.num}"; no preload')
             return
 
-        file_size = os.stat(self[path].temp_file_path).st_size
+        with self.rwlock:
+            info = self.get(path)
+            # A queued check may run after the FUSE handle has been closed.
+            if info is None or info.ref_count <= 0:
+                return
+            file_size = os.stat(info.temp_file_path).st_size
         if track is None or file_size <= 0:
             return
         remaining_seconds = (1.0 - (float(offset) / float(file_size))) * track.duration.seconds()
@@ -346,32 +355,47 @@ class TrackManager:
             return
 
         with self.rwlock:
-            if self.preloaded_next_tracks.get(path, None) is not None:
-                log.debug(f'next track of "{path}" got preloaded in the meanwhile')
+            info = self.get(path)
+            if info is None or info.ref_count <= 0:
                 return
-            # mark as preloaded, so that we don't do it twice
-
+            if path in self.preloaded_next_tracks or path in self.pending_preloads:
+                log.debug(f'next track of "{path}" already preloaded or pending')
+                return
             log.debug(f'preloading next track "{next_track.num}"')
             next_fp = fp.for_other_track(
                 next_track.num, next_track.title, next_track.start, next_track.end,
             )
-            self.preloaded_next_tracks[path] = next_fp
+            self.pending_preloads.add(path)
 
-        # prepare next track and by that add a reference to it to keep it it cache
-        # for the lifetime if this track.
-        self.prepare_track(next_fp.vpath, next_fp)
+        try:
+            # Only publish references actually acquired by prepare_track.
+            # Extraction must not hold rwlock: it can wait on another worker.
+            self.prepare_track(next_fp.vpath, next_fp)
+            with self.rwlock:
+                info = self.get(path)
+                if info is not None and info.ref_count > 0:
+                    self.preloaded_next_tracks[path] = next_fp
+                else:
+                    # The originating handle closed while extraction was running.
+                    self.release_track(next_fp.vpath, next_fp)
+        except Exception:
+            log.exception(f'failed to preload next track of "{path}"')
+            raise
+        finally:
+            with self.rwlock:
+                self.pending_preloads.discard(path)
 
-    def check_next_track(self, path: os.PathLike, fp: FusePath, offset: int) -> None:
+    def check_next_track(self, path: FilePath, fp: FusePath, offset: int) -> None:
         assert fp.is_track
         log.info(f'check_next_track for "{path}" [{offset}]')
         with self.rwlock:
-            if self.preloaded_next_tracks.get(path, None) is not None:
-                log.debug(f'next track already preloaded "{path}"')
+            if path in self.preloaded_next_tracks or path in self.pending_preloads:
+                log.debug(f'next track already preloaded or pending "{path}"')
                 return
         log.info(f'enqueue next track check of "{path}" [{offset}]')
         self.preload_pool.submit(self._do_check_next_track, path, fp, offset)
 
-    def estimate_track_file_size(self, path: os.PathLike, fp: FusePath) -> int:
+    def estimate_track_file_size(self, path: FilePath, fp: FusePath) -> int:
         track_info = self.get(path, None)
         if track_info is None:
             # Metadata clients stat a virtual track before opening it.  Raw
