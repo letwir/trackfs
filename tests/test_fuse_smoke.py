@@ -21,11 +21,17 @@ from mutagen.flac import FLAC
 
 @unittest.skipUnless(os.environ.get("TRACKFS_FUSE_SMOKE") == "1", "set TRACKFS_FUSE_SMOKE=1 for a temporary FUSE mount")
 class FuseSmokeTests(unittest.TestCase):
-    def test_read_tracks_without_artist_or_composer(self):
+    def test_read_flac_tracks_without_artist_or_composer(self):
+        self.check_tracks(".flac")
+
+    def test_read_wave_tracks_without_artist_or_composer(self):
+        self.check_tracks(".wav")
+
+    def check_tracks(self, extension):
         unmount = shutil.which("fusermount") or shutil.which("fusermount3")
         if unmount is None or shutil.which("flac") is None:
             self.skipTest("requires fusermount and FLAC 1.5.0")
-        with tempfile.TemporaryDirectory(prefix="trackfs smoke ") as directory:
+        with tempfile.TemporaryDirectory(prefix='trackfs smoke "quoted"; ') as directory:
             root = Path(directory)
             source = root / "music"
             mount = root / "mount"
@@ -36,9 +42,13 @@ class FuseSmokeTests(unittest.TestCase):
                 stream.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
                 frames = b"".join(struct.pack("<h", int(10000 * math.sin(2 * math.pi * 440 * sample / 44100))) for sample in range(88200))
                 stream.writeframes(frames)
-            subprocess.run(["flac", "--silent", "--force", "-o", str(source / "album.flac"), str(audio)], check=True, timeout=15)
+            destination = source / ("album" + extension)
+            if extension == ".flac":
+                subprocess.run(["flac", "--silent", "--force", "-o", str(destination), str(audio)], check=True, timeout=15)
+            else:
+                shutil.copyfile(audio, destination)
             (source / "album.cue").write_text(
-                'TITLE "Album"\nFILE "album.flac" WAVE\n'
+                f'TITLE "Album"\nFILE "album{extension}" WAVE\n'
                 'TRACK 01 AUDIO\nTITLE "シンデレラNo.1"\nINDEX 01 00:00:00\n'
                 'TRACK 02 AUDIO\nTITLE "mix.flac.#-#.002"\nINDEX 01 00:01:00\n',
                 encoding="utf-8",
@@ -49,6 +59,7 @@ class FuseSmokeTests(unittest.TestCase):
                     [sys.executable, "-m", "trackfs", "--root-allowed", str(source), str(mount)],
                     stdout=output,
                     stderr=subprocess.STDOUT,
+                    env=dict(os.environ, TMPDIR=str(root)),
                 )
                 watchdog = Timer(45, process.kill)
                 watchdog.start()
@@ -77,6 +88,10 @@ class FuseSmokeTests(unittest.TestCase):
                         self.assertEqual(metadata["tracknumber"], [str(index + 1)])
                         self.assertNotIn("artist", metadata)
                         self.assertNotIn("composer", metadata)
+                    # Decoder/encoder scratch files must not survive extraction.
+                    cached = list(root.glob("tmp*"))
+                    self.assertEqual(len(cached), 2)
+                    self.assertTrue(all(path.read_bytes().startswith(b"fLaC") for path in cached))
                 finally:
                     watchdog.cancel()
                     if os.path.ismount(mount):

@@ -6,10 +6,10 @@ import unittest
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 from trackfs.albuminfo import AlbumInfo
-from trackfs.cuesheet import Time
+from trackfs.cuesheet import Time, Track
 from trackfs.flactracks import FlacSplitException, TrackInfo, TrackManager
 from trackfs.fusepath import FusePath
 
@@ -123,6 +123,29 @@ class CacheLifecycleTests(unittest.TestCase):
             cleanup()
         sleep.assert_called_once()
         self.assertFalse(self.temp_file.exists())
+
+    def test_decoder_failure_is_not_hidden_by_a_successful_encoder(self):
+        fp = FusePath("album", ".flac", True, 1, "Title")
+        album = create_autospec(AlbumInfo, instance=True)
+        album.format.return_value = "FLAC"
+        album.track.return_value = Track(1, "A", start=Time(0, 0, 0), end=Time(0, 1, 0))
+        album.track_tags.return_value = {"TITLE": ["quote'; $(echo unsafe)"]}
+        temporary = [Path(self.directory.name) / 'output "quoted".flac', Path(self.directory.name) / "picture"]
+        for path in temporary:
+            path.touch()
+        with patch("trackfs.flactracks.albuminfo.get", return_value=album), patch("trackfs.flactracks.time.sleep"), patch.object(self.manager, "_new_temp_filename", side_effect=[str(path) for path in temporary]), patch.object(self.manager, "_find_album_art", return_value=None), patch("trackfs.flactracks.Popen") as popen, patch("trackfs.flactracks.run", side_effect=[subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]) as run:
+            decoder = popen.return_value.__enter__.return_value
+            decoder.wait.return_value = 5
+            with self.assertRaises(FlacSplitException):
+                self.manager.prepare_track(fp.vpath, fp)
+        self.assertTrue(self.manager._is_unregistered(fp.vpath))
+        self.assertTrue(all(not path.exists() for path in temporary))
+        self.assertIsInstance(popen.call_args.args[0], list)
+        encoded_arguments = run.call_args_list[1].args[0]
+        self.assertIn(str(temporary[0]), encoded_arguments)
+        self.assertIn("--tag=TITLE=quote'; $(echo unsafe)", encoded_arguments)
+        self.assertFalse(any(call.kwargs.get("shell", False) for call in run.call_args_list))
+        decoder.stdout.close.assert_called_once()
 
     def test_stat_uses_exact_generated_size_and_balances_its_reference(self):
         fp = FusePath("album", ".flac", True, 1, "Title")
