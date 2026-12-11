@@ -74,13 +74,13 @@ class AlbumInfo:
                 return None
         else:
             raw_cue = raw_cue[0]
-        log.debug(f"raw cue sheet from FLAC file:\n{raw_cue}")
+            log.debug(f"raw cue sheet from FLAC file:\n{raw_cue}")
         try:
             result = cuesheet.parse(raw_cue, meta.info.length)
         except Exception as exc:
             log.warning(f'could not parse cue sheet; ignore cue sheet: {exc}')
             return None
-        log.debug(f"parsed cue sheet from FLAC file:\n{result}")
+        log.debug(f"parsed cue sheet:\n{result}")
         return result
 
     def tracks(self) -> List[cuesheet.Track]:
@@ -130,7 +130,7 @@ class AlbumInfo:
 
         if 'TRACKTOTAL' not in tags:
             tags['TRACKTOTAL'] = [str(len(self.tracks()))]
-        if 'COMPOSER' not in tags:
+        if 'COMPOSER' not in tags and 'ARTIST' in tags:
             tags['COMPOSER'] = tags['ARTIST']
         return tags
 

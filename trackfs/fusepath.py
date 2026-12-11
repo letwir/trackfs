@@ -13,18 +13,17 @@
 # the individual track-files
 #
 
+import logging
 import os
 import re
 import string
 import unicodedata
-
 from dataclasses import dataclass
 from functools import cached_property
+from typing import Optional
 
-from . import cuesheet
-from . import albuminfo
+from . import albuminfo, cuesheet
 
-import logging
 log = logging.getLogger(__name__)
 
 DEFAULT_TRACK_SEPARATOR     : str   = '.#-#.'
@@ -50,9 +49,8 @@ class Factory:
         separator_rex = re.escape(self.track_separator)
         track_extension_rex = re.escape(self.track_extension)
         flac_cue_rex = (
-            '^(?P<basename>.*)(?P<extension>'+self.album_extension+')'+separator_rex
-            + '(?P<num>\\d+)(?P<title>(\\.[^/]{,'+str(self.max_title_len)
-            + '}?)?)'+track_extension_rex+'$'
+            f'^(?P<basename>.*)(?P<extension>{self.album_extension}){separator_rex}'
+            f'(?P<num>\\d+)(?P<title>(\\.[^/]{{,{self.max_title_len}}}?)?){track_extension_rex}$'
         )
         log.debug("Factory.track_file_regex: "+flac_cue_rex)
         return re.compile(flac_cue_rex)
@@ -65,10 +63,10 @@ class Factory:
         """Construct a FusePath instance from a given virtual path"""
         match = self.track_file_regex.match(path)
         if match is None:
-            log.debug(f'no track file in "{path}"');
+            log.debug(f'no track file in "{path}"')
             (root, ext) = os.path.splitext(path)
             return FusePath(root, ext, _factory=self)
-        log.debug(f'track file in "{path}"');
+        log.debug(f'track file in "{path}"')
         title = match['title'].lstrip()
         return FusePath(
             match['basename'], match['extension'], True,
@@ -90,8 +88,8 @@ class FusePath:
     source_root             : str
     extension               : str
     is_track                : bool          = False
-    num                     : int           = None
-    title                   : str           = None
+    num                     : Optional[int] = None  # noqa: UP045 - Python 3.8 compatibility
+    title                   : Optional[str] = None  # noqa: UP045 - Python 3.8 compatibility
     _factory                : Factory       = _DEFAULT_FACTORY
 
     @property
