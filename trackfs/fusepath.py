@@ -165,7 +165,7 @@ class FusePath:
         log.debug(f'vdir entries:{entries}')
         return entries
 
-    def for_other_track(self, num: int, title: str, start: cuesheet.Time, end: cuesheet.Time):
+    def for_other_track(self, num: int, title: Optional[str], start: Optional[cuesheet.Time], end: Optional[cuesheet.Time]):  # noqa: UP045 - Python 3.8 compatibility
         '''Construct fusepath entry for another track of the same FLAC+CUE file'''
         return FusePath(
             self.source_root, self.extension, True,

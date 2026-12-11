@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+**/__pycache__
+*.egg-info
+build
+dist
+.pypirc
+.env
+devcontainer-local
+devcontainer-local.json
+.devcontainer/devcontainer-local.json
+.pi
+.pi-lens

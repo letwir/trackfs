@@ -1,71 +1,19 @@
-# =================================
-# Dockerfile for trackfs development
-# 
-# Copyright 2020 by Andreas Schmidt
-# All rights reserved.
-# This file is part of the trackfs project
-# and licensed under the terms of the GNU Lesser General Public License v3.0.
-# See https://github.com/andresch/trackfs for details.
-#
-# =================================
+FROM python:3.13-alpine
 
-#FROM docker.io/python:3.8-alpine as builder
-FROM docker:dind
+ARG FLAC_VERSION=1.5.0
+COPY docker/build-flac.sh /tmp/build-flac.sh
+RUN sh /tmp/build-flac.sh "$FLAC_VERSION" && rm /tmp/build-flac.sh
 
-# build flac1.5.0
-RUN \
-  apk update \
-  && apk --no-cache add alpine-sdk git cmake doxygen pandoc \
-  && git clone https://github.com/xiph/flac.git -b 1.5.0 \
-  && cd flac \
-  && git clone https://github.com/xiph/ogg.git \
-  && echo -e "\ntarget_link_libraries(replaygain_analysis m)" >> src/share/replaygain_analysis/CMakeLists.txt \
-  && cmake . \
-  && make -j $(nproc) \
-  && make install \
-  && cd ../
+RUN apk add --no-cache build-base linux-headers git bash libffi-dev openssl-dev fuse-dev \
+    && python -m pip install --no-cache-dir build twine
 
-RUN \
-  apk add --no-cache python3 python3-dev py3-pip py3-virtualenv gcc musl-dev libffi-dev openssl-dev fuse fuse-dev bash curl
+ENV FUSE_LIBRARY_PATH=/usr/lib/libfuse.so.2
+ENV PYTHONPYCACHEPREFIX=/tmp/__pycache__
+RUN printf '\nuser_allow_other\n' >> /etc/fuse.conf \
+    && chmod 666 /etc/passwd
 
-RUN \
-  python3 -m pip install --break-system-packages --upgrade pip \
-  && python3 -m pip install --break-system-packages --upgrade setuptools wheel twine
-
-RUN curl https://raw.githubusercontent.com/nektos/act/master/install.sh | bash
-
-RUN python3 -m pip install --break-system-packages --upgrade mutagen fusepy Lark "chardet>=3.0.2,<4" psutil
-
-# enable non-root users to make FUSE fs non-private
-RUN echo "user_allow_other" >> /etc/fuse.conf 
-
-# FUSE requires that the user that mounts the FUSE filesystem
-# has an entry in /etc/passwd
-# Since we want to allow (and encourage) the usage of docker's
-# --user option to run the container as non-root user, 
-# and with that don't know the uid of the user at build time
-# we can't create the entry for that user at build time
-# and also can't use adduser command during runtime as this would
-# require root privileges.
-# Instead we open /etc/passwd for writing. 
-# As /ets/shadow is still protected this should not cause harm,
-# even if some attacker finds a way to take over the container
-
-RUN chmod 666 /etc/passwd 
-
-# source directory containing flac+cue files
-VOLUME /src
-
-# mount point where to generate the tracks from the flac+cue files
-VOLUME /dst
-
-# mount project directory into docker
-VOLUME /work
-
-# copy launch script
-COPY dev-launcher.sh /usr/local/bin/
+WORKDIR /work
+VOLUME ["/src", "/dst", "/work"]
+COPY dev-launcher.sh /usr/local/bin/dev-launcher.sh
 RUN chmod 555 /usr/local/bin/dev-launcher.sh
-
 ENTRYPOINT ["/usr/local/bin/dev-launcher.sh"]
-
-

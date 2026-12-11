@@ -7,18 +7,16 @@
 # See https://github.com/andresch/trackfs for details.
 #
 
-import re
+import logging
 import os
-import shlex
-from functools import lru_cache, cached_property
-from typing import List, Optional
+import re
+from functools import cached_property, lru_cache
+from typing import Any, List, Optional  # noqa: UP035 - Python 3.8 compatibility
 
-from mutagen import File
 import chardet
+from mutagen import File
 
 from . import cuesheet
-
-import logging
 
 log = logging.getLogger(__name__)
 
@@ -34,13 +32,17 @@ class AlbumInfo:
         self.path: str = path
 
     @cached_property
-    def meta(self) -> File:
-        return File(self.path)
+    def meta(self) -> Any:
+        # Mutagen returns format-specific objects with different info/tags APIs.
+        meta = File(self.path)
+        if meta is None:
+            raise ValueError(f'unsupported or invalid audio file "{self.path}"')
+        return meta
 
     def format(self) -> str:
         return type(self.meta).__name__.upper()
 
-    def _find_accompanying_cue_file(self) -> Optional[os.PathLike]:
+    def _find_accompanying_cue_file(self) -> Optional[str]:  # noqa: UP045 - Python 3.8 compatibility
         for basename in [self.path, os.path.splitext(self.path)[0]]:
             for ext in self.CUE_FILE_EXTS:
                 fn = basename + ext
@@ -53,11 +55,14 @@ class AlbumInfo:
         if cue_path is None:
             return None
         log.debug(f"found accompanying cue sheet")
-        with open(cue_path, "rb") as fh:
-            cue_bytes = fh.read()
         try:
-            cue_str = cue_bytes.decode(chardet.detect(cue_bytes)['encoding'])
-        except (LookupError, UnicodeDecodeError, TypeError) as exc:
+            with open(cue_path, "rb") as fh:
+                cue_bytes = fh.read()
+            encoding = chardet.detect(cue_bytes)['encoding']
+            if encoding is None:
+                raise LookupError('no encoding detected')
+            cue_str = cue_bytes.decode(encoding)
+        except (OSError, LookupError, UnicodeDecodeError, TypeError) as exc:
             log.warning(f'could not detect/decode character set of cue sheet file "{cue_path}": {exc}')
             return None
         log.debug(f"cue-sheet:\n{cue_str}")
@@ -117,15 +122,20 @@ class AlbumInfo:
             tags['ALBUM'] = tags['TITLE']
 
         # add missing tags from cue sheet
-        for (k, v) in self.cue.tags().items():
-            if k not in tags:
-                tags[k] = v
+        cue = self.cue
+        if cue is not None:
+            for (k, v) in cue.tags().items():
+                if k not in tags:
+                    tags[k] = v
 
         return tags
 
     def track_tags(self, num):
         tags = self._album_tags()
-        for (k, vs) in self.track(num).tags().items():
+        track = self.track(num)
+        if track is None:
+            raise ValueError(f'track {num} not found in "{self.path}"')
+        for (k, vs) in track.tags().items():
             tags[k] = vs
 
         if 'TRACKTOTAL' not in tags:

@@ -148,6 +148,11 @@ in the title to be replaced as well.
 
 While the tracks can be used like regular files, they don't exist in the physical file system on your machine. Instead `trackfs` creates them on the fly whenever an application starts loading any of the track files. This usually takes (depending on your system) a few seconds.
 
+Virtual track sizes are exact. The first `stat`/metadata request may therefore
+extract the track before it is opened; the generated file is cached for the
+normal temporary-file TTL. This costs more work during a cold metadata scan,
+but avoids truncated reads and incorrect range responses caused by estimates.
+
 #### Docker arguments
 
 In case you're not familiar with docker, a quick explanation on the used docker arguments:
@@ -207,7 +212,16 @@ Instead it is recommended to let `trackfs` run as a regular user. For that to wo
   Activate debug-level logging
 
 
-You can use `-h`, `--help` to get a list of all all options. Keep in mind that the parameters `root` and `mount` are already defined with the two `-v` options to `docker run` and are implicitly set by the docker container.
+You can use `-h`, `--help` to get a list of all options. The image defaults to
+`-t 256 /src /dst`. Supplying command arguments replaces these defaults, so include
+the source and mount paths when overriding options, for example:
+
+```sh
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+    --security-opt apparmor:unconfined \
+    -v /path/to/music:/src:ro -v /path/to/mount:/dst:rshared \
+    trackfs:local --root-allowed -t 40 /src /dst
+```
 
 Meta-Data in in Track Files
 ---------------------------
@@ -232,6 +246,51 @@ Manual Installation
 -------------------
 
 In case you want/have to run `trackfs` on some linux system without docker you can also install the python package `trackfs` manually. Please refer to the [homepage of the trackfs python package](https://pypi.org/project/trackfs/) for further information. 
+
+Building this checkout and development
+--------------------------------------
+
+The runtime and development images use Python 3.13 and FLAC 1.5.0. The Python
+package retains compatibility with Python 3.8 and newer. Package metadata lives
+in `pyproject.toml`, and `VERSION` is the single source of the package version.
+
+Build the current checkout (no installation from a third-party Git branch):
+
+```sh
+docker build -t trackfs:local .
+docker run --rm trackfs:local --help
+```
+
+The Compose configuration builds that same checkout. Set explicit IDs and paths
+before starting it:
+
+```sh
+export TRACKFS_UID="$(id -u)"
+export TRACKFS_GID="$(id -g)"
+export SRC_PATH=/absolute/path/to/music
+export DST_PATH=/absolute/path/to/mount
+docker compose config
+docker compose up --build -d
+```
+
+Prefer a non-root UID/GID with read access to the source and write access to the
+mount directory. If deliberately running as root, explicitly override the
+service command to include `--root-allowed` as well as `/src /dst`.
+
+For development, open the repository in its Dev Container, or build
+`docker build -f Dockerfile.dev -t trackfs:dev .` and bind-mount the checkout at
+`/work`. The launcher installs `.[dev]` into `/work/.venv` without clearing an
+existing environment. The developer commands in `tools.sh` use this workspace.
+
+The validation workflow tests Python 3.8/3.13, builds an sdist and a wheel from
+it, tests both installed CLI entrypoints, and builds/smoke-tests both Docker
+images, including a temporary FUSE read/FLAC-integrity test in the development
+container. No production music library or mount is used by these checks.
+To run that opt-in smoke test locally with FLAC 1.5.0 and FUSE permissions:
+
+```sh
+TRACKFS_FUSE_SMOKE=1 python -m unittest discover -s tests -v
+```
 
 Status
 ------
