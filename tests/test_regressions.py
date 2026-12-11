@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import create_autospec
 
 from trackfs.albuminfo import AlbumInfo
 from trackfs.cuesheet import Time, Track
@@ -29,7 +30,7 @@ class AlbumInfoTests(unittest.TestCase):
                     'TITLE "Концерт"\nFILE "album.flac" WAVE\nTRACK 01 AUDIO\nTITLE "Первая"\nINDEX 01 00:00:00\n'.encode("cp1251")
                 )
             cue = AlbumInfo(flac_path)._cue_from_external_file()
-            self.assertIn("Концерт", cue)
+            self.assertIn("Концерт", cue or "")
 
 
 class FusePathTests(unittest.TestCase):
@@ -53,16 +54,16 @@ class FusePathTests(unittest.TestCase):
         self.assertTrue(path.is_track)
         self.assertEqual(path.num, 1)
 
+
 class TrackManagerTests(unittest.TestCase):
     def test_next_track_uses_position_not_track_number_as_index(self):
         first = Track(10, "A", start=Time(0, 0, 0), end=Time(0, 1, 0))
         second = Track(20, "A", start=Time(0, 1, 0), end=Time(0, 2, 0))
 
-        class Album:
-            def tracks(self):
-                return [first, second]
+        album = create_autospec(AlbumInfo, instance=True)
+        album.tracks.return_value = [first, second]
 
-        current, following = TrackManager._find_this_and_next_track(Album(), 10)
+        current, following = TrackManager._find_this_and_next_track(album, 10)
         self.assertIs(current, first)
         self.assertIs(following, second)
 

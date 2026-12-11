@@ -87,10 +87,8 @@ class PreloadLifecycleTests(unittest.TestCase):
         self.assertFalse(self.manager.preloaded_next_tracks)
 
     def test_failed_preload_clears_pending_state_and_can_retry(self):
-        with patch.object(self.manager, "prepare_track", side_effect=FlacSplitException("failed")):
-            with self.assertLogs("trackfs.flactracks", level="ERROR"):
-                with self.assertRaises(FlacSplitException):
-                    self.check()
+        with patch.object(self.manager, "prepare_track", side_effect=FlacSplitException("failed")), self.assertLogs("trackfs.flactracks", level="ERROR"), self.assertRaises(FlacSplitException):
+            self.check()
         self.assertFalse(self.manager.pending_preloads)
         self.assertFalse(self.manager.preloaded_next_tracks)
         with patch.object(self.manager, "prepare_track", side_effect=self.prepare):
