@@ -122,7 +122,16 @@ class FusePath:
             return ""
         else:
             clean_title = unicodedata.normalize('NFC', self.title)[:self.max_title_len]
-            return "."+''.join("_" if c in '[]\\/:*?%&$\'`"<>|+' else c for c in clean_title)
+            clean_title = ''.join("_" if c in '[]\\/:*?%&$\'`"<>|+' else c for c in clean_title)
+            if self.track_separator and self.track_separator in clean_title:
+                # A title like "mix.flac.#-#.002" would otherwise be parsed
+                # as another source/track. Remove one separator character
+                # entirely so even repeated/overlapping separators are safe.
+                # Prefer a non-dot character to preserve ordinary title dots.
+                reserved = next((c for c in self.track_separator if c != '.'), '.')
+                replacement = '-' if reserved == '_' else '_'
+                clean_title = clean_title.replace(reserved, replacement)
+            return "." + clean_title
 
     @property
     def vpath(self):

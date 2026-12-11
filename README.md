@@ -138,6 +138,14 @@ Once started you will find all directories and files from your music library als
 
     {album-file}.#-#.{tracknumber}.{track-title}.flac
 
+Dots in track titles are preserved. If a title contains the reserved track
+separator (`.#-#.` by default), one of its characters is replaced in the filename
+to keep the source album and track number unambiguous. For example,
+`mix.flac.#-#.002` becomes `mix.flac._-_.002` in the filename. This affects only
+the virtual filename, not the title stored in the track's tags. The same rule
+applies to custom separators; a separator consisting only of dots requires dots
+in the title to be replaced as well.
+
 While the tracks can be used like regular files, they don't exist in the physical file system on your machine. Instead `trackfs` creates them on the fly whenever an application starts loading any of the track files. This usually takes (depending on your system) a few seconds.
 
 #### Docker arguments
