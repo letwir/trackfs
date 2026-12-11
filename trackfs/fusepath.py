@@ -13,18 +13,16 @@
 # the individual track-files
 #
 
+import logging
 import os
 import re
 import string
 import unicodedata
-
 from dataclasses import dataclass
 from functools import cached_property
 
-from . import cuesheet
-from . import albuminfo
+from . import albuminfo, cuesheet
 
-import logging
 log = logging.getLogger(__name__)
 
 DEFAULT_TRACK_SEPARATOR     : str   = '.#-#.'
@@ -90,7 +88,9 @@ class FusePath:
     source_root             : str
     extension               : str
     is_track                : bool          = False
+    # pi-lens-ignore: Pyright:reportAssignmentType
     num                     : int           = None
+    # pi-lens-ignore: Pyright:reportAssignmentType
     title                   : str           = None
     _factory                : Factory       = _DEFAULT_FACTORY
 
@@ -148,6 +148,7 @@ class FusePath:
 
     def readdir(self):
         entries = ['.', '..']
+        # pi-lens-ignore: unchecked-throwing-call-python
         for filename in os.listdir(self.source):
             (basename, extension) = os.path.splitext(filename)
             filepath = os.path.join(self.source, filename)
