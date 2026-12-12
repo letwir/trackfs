@@ -82,9 +82,8 @@ class CacheLifecycleTests(unittest.TestCase):
         self.temp_file.write_bytes(b"flac")
 
     def test_expired_track_is_checked_and_deleted_under_the_same_lock(self):
-        with patch("trackfs.flactracks.Thread") as thread:
+        with patch("trackfs.flactracks.Thread"):
             self.manager._add("track", self.temp_file)
-            cleanup = thread.call_args.kwargs["target"]
         self.manager.registry["track"] = TrackInfo(self.temp_file, 0, 0)
         remove = os.remove
 
@@ -102,26 +101,25 @@ class CacheLifecycleTests(unittest.TestCase):
             probe.join(timeout=5)
             self.assertFalse(probe.is_alive())
             self.assertEqual(acquired, [False])
-            self.assertNotIn("track", self.manager.registry)
+            # The entry remains discoverable until unlink has succeeded,
+            # but no other opener can acquire its reference while locked.
+            self.assertIn("track", self.manager.registry)
             remove(path)
 
         with patch("trackfs.flactracks.os.remove", side_effect=check_remove):
-            cleanup()
+            self.manager._cleanup_cache()
         self.assertFalse(self.temp_file.exists())
+        self.assertNotIn("track", self.manager.registry)
 
     def test_active_track_is_not_evicted(self):
-        with patch("trackfs.flactracks.Thread") as thread:
+        with patch("trackfs.flactracks.Thread"):
             self.manager._add("track", self.temp_file)
-            cleanup = thread.call_args.kwargs["target"]
-
-        def release_after_wait(_seconds):
-            self.assertTrue(self.temp_file.exists())
-            self.assertEqual(self.manager["track"].ref_count, 1)
-            self.manager.registry["track"] = TrackInfo(self.temp_file, 0, 0)
-
-        with patch("trackfs.flactracks.time.sleep", side_effect=release_after_wait) as sleep:
-            cleanup()
-        sleep.assert_called_once()
+        self.manager.cache_max_bytes = 0
+        self.manager._cleanup_cache()
+        self.assertTrue(self.temp_file.exists())
+        self.assertEqual(self.manager["track"].ref_count, 1)
+        self.manager.registry["track"] = TrackInfo(self.temp_file, 0, 0)
+        self.manager._cleanup_cache()
         self.assertFalse(self.temp_file.exists())
 
     def test_decoder_failure_is_not_hidden_by_a_successful_encoder(self):

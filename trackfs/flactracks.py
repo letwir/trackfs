@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from math import trunc
 from subprocess import DEVNULL, PIPE, Popen, run
 from tempfile import mkstemp
-from threading import RLock, Thread
+from threading import Condition, RLock, Thread
 from typing import Dict, Optional, Tuple, Union
 
 import psutil
@@ -44,6 +44,7 @@ class TrackInfo:
     ref_count: int = 1
     last_accessed: float = field(default_factory=time.time)
     duration: float = 0.0
+    size_bytes: int = 0
 
 
 class TrackManager:
@@ -59,41 +60,80 @@ class TrackManager:
     """
 
     DEFAULT_TEMP_FILE_TTL = 60
+    DEFAULT_CACHE_MAX_BYTES = 1024 * 1024 * 1024
+    # Include running checks in the limit; never let read traffic build an
+    # unbounded ThreadPoolExecutor queue while converters or storage are slow.
+    MAX_PRELOAD_CHECKS = 64
     # We should keep the lead time big enough, as the calculation of the
     # remaining track time is based on percentage of file-size
     DEFAULT_PRELOAD_LEAD_TIME = DEFAULT_TEMP_FILE_TTL // 2
 
     def __init__(self) -> None:
         self.rwlock: RLock = RLock()
+        self.track_ready = Condition(self.rwlock)
         self.registry: Dict[FilePath, Optional[TrackInfo]] = {}
         self.preload_pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="preload")
         self.preloaded_next_tracks: Dict[FilePath, FusePath] = {}
         self.pending_preloads = set()
+        self.queued_preload_checks = set()
         # Default to half the track duration; allow an explicit legacy override.
         self.preload_lead_time: Optional[float] = None
         self.temp_file_ttl: int = TrackManager.DEFAULT_TEMP_FILE_TTL
+        self.cache_max_bytes = self.DEFAULT_CACHE_MAX_BYTES
+        self._cleanup_thread = None
 
     def _add(self, key: FilePath, track_file: FilePath, duration: float = 0.0) -> None:
+        try:
+            size = os.stat(track_file).st_size
+        except OSError as exc:
+            raise FlacSplitException(f'cannot cache generated track "{key}"') from exc
         with self.rwlock:
-            self.registry[key] = TrackInfo(track_file, duration=duration)
+            self.registry[key] = TrackInfo(track_file, duration=duration, size_bytes=size)
+            self._cleanup_cache()
+            self.track_ready.notify_all()
+            if self._cleanup_thread is None:
+                self._cleanup_thread = Thread(target=self._cleanup, name="track-cache", daemon=True)
+                self._cleanup_thread.start()
 
-        def cleanup():
-            while True:
-                with self.rwlock:
-                    info = self.registry.get(key)
-                    if info is None:
-                        return
-                    ttl = max(self.temp_file_ttl, 2 * info.duration)
-                    if info.ref_count <= 0 and (time.time() - info.last_accessed > ttl):
-                        # Check and remove atomically: a reopen must not acquire
-                        # a reference between the expiry check and deletion.
-                        log.debug(f'delete track "{key}"')
-                        self.registry.pop(key, None)
-                        self._remove_temp_file(info.temp_file_path)
-                        return
-                time.sleep(max(0.01, self.temp_file_ttl / 2))
+    def _cleanup_cache(self) -> None:
+        """Expire idle files and enforce the byte budget, never evicting a user.
 
-        Thread(target=cleanup, daemon=True).start()
+        The budget covers published cache files. Active tracks and converter
+        scratch files can temporarily exceed it. Idle files are LRU victims
+        even before their normal TTL when a metadata scan fills the cache.
+        """
+        with self.rwlock:
+            available = [(key, info) for key, info in self.registry.items() if info is not None]
+            total = sum(info.size_bytes for _, info in available)
+            now = time.time()
+            idle = sorted((item for item in available if item[1].ref_count <= 0),
+                          key=lambda item: item[1].last_accessed)
+            for key, info in idle:
+                expired = now - info.last_accessed > max(self.temp_file_ttl, 2 * info.duration)
+                if not expired and total <= self.cache_max_bytes:
+                    continue
+                # Keep deletion atomic with reference acquisition. Remove the
+                # registry entry only after unlink succeeds, so errors can retry.
+                try:
+                    self._remove_temp_file(info.temp_file_path)
+                except OSError:
+                    log.exception(f'could not delete cached track "{key}"')
+                    continue
+                del self.registry[key]
+                total -= info.size_bytes
+
+    def _cleanup(self) -> None:
+        # One lazy worker per manager, rather than one sleeping thread for each
+        # track produced during a large library scan. Exit when the cache drains.
+        with self.track_ready:
+            try:
+                while self.registry:
+                    self._cleanup_cache()
+                    if not self.registry:
+                        break
+                    self.track_ready.wait(timeout=max(0.01, self.temp_file_ttl / 2))
+            finally:
+                self._cleanup_thread = None
 
     def _is_unregistered(self, key: FilePath) -> bool:
         """Is the track at the given key not yet registered?"""
@@ -137,6 +177,7 @@ class TrackManager:
     def __delitem__(self, key: FilePath) -> None:
         with self.rwlock:
             del self.registry[key]
+            self.track_ready.notify_all()
 
     @staticmethod
     def _tag_as_flac_arg(tag_name, tag_value):
@@ -266,19 +307,17 @@ class TrackManager:
     def prepare_track(self, path: FilePath, fp: FusePath) -> FilePath:
         log.info(f'prepare track "{path}"')
         assert fp.is_track
-        ready_to_process = False
-        while not ready_to_process:
-            with self.rwlock:
+        with self.track_ready:
+            while True:
                 if self._is_unregistered(path):
-                    ready_to_process = True
                     self._announce(path)
-                elif self._is_registered(path):
-                    # we already have cached that track =>
-                    # register additional usage
+                    break
+                if self._is_registered(path):
+                    # Acquire the reference before cleanup can expire the file.
                     return self._change_usage(path, +1).temp_file_path
-
-            # give other thread time to finish processing
-            time.sleep(0.5)
+                # Release rwlock while another opener extracts this track.
+                # Completion and failure both notify, without polling latency.
+                self.track_ready.wait()
         try:
             album_info = albuminfo.get(fp.source)
             audio_format = album_info.format()
@@ -309,6 +348,7 @@ class TrackManager:
                 if next_track is not None:
                     log.debug(f'release preloaded next track of "{next_track.vpath}"')
                     self.release_track(next_track.vpath, next_track)
+            self._cleanup_cache()
 
     @staticmethod
     def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Optional[Track], Optional[Track]]:  # noqa: UP006, UP045 - Python 3.8 compatibility
@@ -385,11 +425,26 @@ class TrackManager:
         assert fp.is_track
         log.info(f'check_next_track for "{path}" [{offset}]')
         with self.rwlock:
-            if path in self.preloaded_next_tracks or path in self.pending_preloads:
-                log.debug(f'next track already preloaded or pending "{path}"')
+            if (path in self.preloaded_next_tracks or path in self.pending_preloads
+                    or path in self.queued_preload_checks
+                    or len(self.queued_preload_checks) >= self.MAX_PRELOAD_CHECKS):
                 return
-        log.info(f'enqueue next track check of "{path}" [{offset}]')
-        self.preload_pool.submit(self._do_check_next_track, path, fp, offset)
+            self.queued_preload_checks.add(path)
+
+        def check():
+            try:
+                self._do_check_next_track(path, fp, offset)
+            finally:
+                with self.rwlock:
+                    self.queued_preload_checks.discard(path)
+
+        log.debug(f'enqueue next track check of "{path}" [{offset}]')
+        try:
+            self.preload_pool.submit(check)
+        except Exception:
+            with self.rwlock:
+                self.queued_preload_checks.discard(path)
+            raise
 
     def estimate_track_file_size(self, path: FilePath, fp: FusePath) -> int:
         # Retain the method name for compatibility, but never estimate st_size:

@@ -122,18 +122,15 @@ class LatestIntegrationTests(unittest.TestCase):
             with self.subTest(duration=duration):
                 scratch = self.root / "scratch"
                 scratch.write_bytes(b"cached")
-                with patch("trackfs.flactracks.Thread") as thread:
+                with patch("trackfs.flactracks.Thread"):
                     manager._add(self.key, scratch, duration)
                 manager.registry[self.key] = replace(manager[self.key], ref_count=0, last_accessed=1000 - age)
 
-                def wait(_seconds, scratch=scratch):
+                with patch("trackfs.flactracks.time.time", return_value=1000):
+                    manager._cleanup_cache()
                     self.assertTrue(scratch.exists())
                     manager.registry[self.key] = replace(manager[self.key], last_accessed=0)
-
-                with patch("trackfs.flactracks.time.time", return_value=1000), \
-                        patch("trackfs.flactracks.time.sleep", side_effect=wait) as sleep:
-                    thread.call_args.kwargs["target"]()
-                sleep.assert_called_once()
+                    manager._cleanup_cache()
                 self.assertFalse(scratch.exists())
                 self.assertNotIn(self.key, manager.registry)
 

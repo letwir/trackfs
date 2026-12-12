@@ -301,12 +301,26 @@ For development, open the repository in its Dev Container, or build
 `/work`. The launcher installs `.[dev]` into `/work/.venv` without clearing an
 existing environment. The developer commands in `tools.sh` use this workspace.
 
-Idle extracted tracks are retained for at least 60 seconds and twice their
-track duration, whichever is longer. Preloading starts halfway through a track.
-This avoids short fixed lifetimes during playback, but retains scratch data
-longer for long tracks; metadata scans still incur the extraction costs described
-above. Active references are never evicted, and failed/stale releases do not
-underflow reference counts.
+Idle extracted tracks normally remain cached for at least 60 seconds and twice
+their track duration, whichever is longer. To keep large metadata scans from
+filling a tmpfs-backed temporary directory, the published track cache has a
+1 GiB budget: least-recently-used idle files can be removed before their TTL
+when that budget is exceeded. Active references are never evicted, so active
+tracks and in-progress converter scratch files can temporarily exceed the budget.
+One lazy cleanup thread services the whole cache and exits when it drains.
+Preloading starts halfway through a track; speculative checks are coalesced per
+path and limited to 64 queued/running checks. Failed/stale releases do not
+underflow reference counts. Metadata scans still incur extraction costs.
+
+When sharing a host FUSE mount with an LXC/container, a host-side TrackFS restart
+can leave an existing bind mount attached to the disconnected old filesystem.
+Stop consuming containers before restarting TrackFS, verify that the host mount
+is ready, and then start the containers so they bind the new mount. A
+`Transport endpoint is not connected` error inside a container while the host
+path works is a sign of this problem; compare the mount device IDs with
+`findmnt -T <path> -o TARGET,MAJ:MIN,FSTYPE` in both namespaces. Restart the
+consumer container if needed; a shared bind mount alone does not guarantee that
+replacing the host FUSE mount updates an already-running consumer.
 
 The validation workflow tests Python 3.8/3.13, builds an sdist and a wheel from
 it, tests both installed CLI entrypoints, and builds/smoke-tests both Docker
