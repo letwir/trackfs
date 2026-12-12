@@ -17,3 +17,9 @@ __pycache__/
 
 devcontainer-local/
 devcontainer-local.json
+buildimage.sh
+
+*.tar
+*.gz
+*.tgz
+*.zip

@@ -3,6 +3,7 @@
 Run with TRACKFS_FUSE_SMOKE=1 and permission to mount /dev/fuse.
 """
 
+import errno
 import math
 import os
 import shutil
@@ -27,7 +28,10 @@ class FuseSmokeTests(unittest.TestCase):
     def test_read_wave_tracks_without_artist_or_composer(self):
         self.check_tracks(".wav")
 
-    def check_tracks(self, extension):
+    def test_read_tracks_and_links_through_symlinked_source_root(self):
+        self.check_tracks(".flac", symlink_root=True)
+
+    def check_tracks(self, extension, symlink_root=False):
         unmount = shutil.which("fusermount") or shutil.which("fusermount3")
         if unmount is None or shutil.which("flac") is None:
             self.skipTest("requires fusermount and FLAC 1.5.0")
@@ -53,10 +57,18 @@ class FuseSmokeTests(unittest.TestCase):
                 'TRACK 02 AUDIO\nTITLE "mix.flac.#-#.002"\nINDEX 01 00:01:00\n',
                 encoding="utf-8",
             )
+            mapped_source = source
+            if symlink_root:
+                mapped_source = root / "music-alias"
+                mapped_source.symlink_to(source, target_is_directory=True)
+                (source / "notes.txt").write_bytes(b"notes")
+                (source / "nested").mkdir()
+                (source / "nested" / "absolute-link").symlink_to(source / "notes.txt")
+                (source / "directory-link").symlink_to(source / "nested", target_is_directory=True)
             log = root / "trackfs.log"
             with log.open("w") as output:
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "trackfs", "--root-allowed", str(source), str(mount)],
+                    [sys.executable, "-m", "trackfs", "--root-allowed", str(mapped_source), str(mount)],
                     stdout=output,
                     stderr=subprocess.STDOUT,
                     env=dict(os.environ, TMPDIR=str(root)),
@@ -88,6 +100,15 @@ class FuseSmokeTests(unittest.TestCase):
                         self.assertEqual(metadata["tracknumber"], [str(index + 1)])
                         self.assertNotIn("artist", metadata)
                         self.assertNotIn("composer", metadata)
+                    if symlink_root:
+                        self.assertTrue((mount / "directory-link").is_symlink())
+                        self.assertEqual(os.readlink(mount / "directory-link"), "nested")
+                        self.assertEqual(os.readlink(mount / "nested" / "absolute-link"), "../notes.txt")
+                        self.assertEqual((mount / "directory-link" / "absolute-link").read_bytes(), b"notes")
+                        with self.assertRaises(OSError) as raised:
+                            os.open(mount / "notes.txt", os.O_RDONLY | os.O_TRUNC)
+                        self.assertEqual(raised.exception.errno, errno.EROFS)
+                        self.assertEqual((source / "notes.txt").read_bytes(), b"notes")
                     # Decoder/encoder scratch files must not survive extraction.
                     cached = list(root.glob("tmp*"))
                     self.assertEqual(len(cached), 2)

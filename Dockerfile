@@ -1,19 +1,27 @@
-# Build the checkout being tested, not a moving third-party Git branch.
-FROM python:3.13-alpine
-
+# Build only FLAC once; application edits reuse this cached layer.
+FROM python:3.13-alpine AS flac-builder
 ARG FLAC_VERSION=1.5.0
 COPY docker/build-flac.sh /tmp/build-flac.sh
-RUN sh /tmp/build-flac.sh "$FLAC_VERSION" && rm /tmp/build-flac.sh
+RUN sh /tmp/build-flac.sh "$FLAC_VERSION"
 
-COPY . /tmp/trackfs
-RUN apk add --no-cache --virtual .python-build-deps build-base linux-headers \
-    && python -m pip install --no-cache-dir /tmp/trackfs \
-    && apk del .python-build-deps \
-    && rm -rf /tmp/trackfs
+# Compilers and Python build dependencies never enter the runtime image.
+FROM python:3.13-alpine AS app-builder
+RUN apk add --no-cache build-base linux-headers
+WORKDIR /app
+COPY pyproject.toml setup.py VERSION README.md LICENSE.md ./
+COPY trackfs ./trackfs
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/python -m pip install --no-cache-dir . \
+    && /opt/venv/bin/python -m pip uninstall -y pip setuptools
 
-ENV FUSE_LIBRARY_PATH=/usr/lib/libfuse.so.2
-RUN printf '\nuser_allow_other\n' >> /etc/fuse.conf \
+FROM python:3.13-alpine AS runtime
+RUN apk add --no-cache fuse libogg libstdc++ \
+    && printf '\nuser_allow_other\n' >> /etc/fuse.conf \
     && chmod 666 /etc/passwd
+ENV PATH="/opt/venv/bin:${PATH}" \
+    FUSE_LIBRARY_PATH=/usr/lib/libfuse.so.2
+COPY --from=flac-builder /usr/local/bin/flac /usr/local/bin/metaflac /usr/local/bin/
+COPY --from=app-builder /opt/venv /opt/venv
 
 VOLUME ["/src", "/dst"]
 COPY launcher.sh /usr/local/bin/launcher.sh

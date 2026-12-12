@@ -15,7 +15,7 @@ import shlex
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import trunc
 from subprocess import DEVNULL, PIPE, Popen, run
 from tempfile import mkstemp
@@ -43,6 +43,7 @@ class TrackInfo:
     temp_file_path: FilePath
     ref_count: int = 1
     last_accessed: float = field(default_factory=time.time)
+    duration: float = 0.0
 
 
 class TrackManager:
@@ -68,12 +69,13 @@ class TrackManager:
         self.preload_pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="preload")
         self.preloaded_next_tracks: Dict[FilePath, FusePath] = {}
         self.pending_preloads = set()
-        self.preload_lead_time: int = TrackManager.DEFAULT_PRELOAD_LEAD_TIME
+        # Default to half the track duration; allow an explicit legacy override.
+        self.preload_lead_time: Optional[float] = None
         self.temp_file_ttl: int = TrackManager.DEFAULT_TEMP_FILE_TTL
 
-    def _add(self, key: FilePath, track_file: FilePath) -> None:
+    def _add(self, key: FilePath, track_file: FilePath, duration: float = 0.0) -> None:
         with self.rwlock:
-            self.registry[key] = TrackInfo(track_file)
+            self.registry[key] = TrackInfo(track_file, duration=duration)
 
         def cleanup():
             while True:
@@ -81,14 +83,15 @@ class TrackManager:
                     info = self.registry.get(key)
                     if info is None:
                         return
-                    if info.ref_count <= 0 and (time.time() - info.last_accessed > self.temp_file_ttl):
+                    ttl = max(self.temp_file_ttl, 2 * info.duration)
+                    if info.ref_count <= 0 and (time.time() - info.last_accessed > ttl):
                         # Check and remove atomically: a reopen must not acquire
                         # a reference between the expiry check and deletion.
                         log.debug(f'delete track "{key}"')
                         self.registry.pop(key, None)
                         self._remove_temp_file(info.temp_file_path)
                         return
-                time.sleep(self.temp_file_ttl / 2)
+                time.sleep(max(0.01, self.temp_file_ttl / 2))
 
         Thread(target=cleanup, daemon=True).start()
 
@@ -116,7 +119,7 @@ class TrackManager:
     def _change_usage(self, key: FilePath, delta: int) -> TrackInfo:
         with self.rwlock:
             info = self[key]
-            info = TrackInfo(info.temp_file_path, info.ref_count + delta, time.time())
+            info = replace(info, ref_count=info.ref_count + delta, last_accessed=time.time())
             self.registry[key] = info
         return info
 
@@ -215,7 +218,7 @@ class TrackManager:
                 decode_rc = decoder.wait()
             if encoded.returncode != 0 or decode_rc != 0:
                 raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
-            self._add(path, track_file)
+            self._add(path, track_file, track.duration.seconds())
             return track_file
         except Exception:
             self._remove_temp_file(track_file)
@@ -251,7 +254,7 @@ class TrackManager:
             log.debug(f'extracting track with command: {flac_cmd!r}')
             if run(flac_cmd, stdout=None, stderr=DEVNULL).returncode != 0:
                 raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
-            self._add(path, track_file)
+            self._add(path, track_file, track.duration.seconds())
             return track_file
         except Exception:
             self._remove_temp_file(track_file)
@@ -297,6 +300,10 @@ class TrackManager:
         log.info(f'release track "{path}"')
         assert fp.is_track
         with self.rwlock:
+            info = self.get(path)
+            if info is None or info.ref_count <= 0:
+                # Failed opens / stale releases must not underflow references.
+                return
             if self._change_usage(path, -1).ref_count == 0:
                 next_track = self.preloaded_next_tracks.pop(path, None)
                 if next_track is not None:
@@ -336,8 +343,11 @@ class TrackManager:
         if track is None or file_size <= 0:
             return
         remaining_seconds = (1.0 - (float(offset) / float(file_size))) * track.duration.seconds()
-        if remaining_seconds > self.preload_lead_time:
-            log.debug(f'more than ~{self.preload_lead_time} seconds to play; no preload')
+        lead_time = self.preload_lead_time
+        if lead_time is None:
+            lead_time = track.duration.seconds() / 2
+        if remaining_seconds > lead_time:
+            log.debug(f'more than ~{lead_time} seconds to play; no preload')
             return
 
         with self.rwlock:

@@ -23,7 +23,7 @@ FUSEを使って、**1曲ずつの仮想ファイルとして見せる**ツー�
   
 ## 使い方
 > [!NOTE]
-> Docker 動作は未検証です。
+> Docker は CI でビルド・CLI・一時 FUSE マウントを検証します。本番への適用は別途行ってください。
 ### インストール  
 ```bash
 # flac1.5.0のビルド(Ubuntu 24.04は必要。25以降は不要)
@@ -273,6 +273,25 @@ docker compose config
 docker compose up --build -d
 ```
 
+The runtime image uses separate FLAC/application build stages and copies only
+runtime binaries and an installed virtual environment; build tools are excluded.
+
+For absolute symlinks whose targets need their original host paths inside the
+container, optionally mount a **narrow library parent** read-only:
+
+```sh
+export SRC_ROOT=/absolute/path/to/library-parent
+docker compose -f docker-compose.yml -f docker-compose.symlinks.yml config
+docker compose -f docker-compose.yml -f docker-compose.symlinks.yml up --build -d
+```
+
+Do not set `SRC_ROOT` to `/` or expose unrelated host directories. This override
+is opt-in and does not change the default source/mount bindings. A symlinked
+source root is supported; absolute links within either its lexical or canonical
+root are translated to relative links inside the FUSE mount. External and
+already-relative link targets are preserved, as are directory symlinks below
+the mounted root.
+
 Prefer a non-root UID/GID with read access to the source and write access to the
 mount directory. If deliberately running as root, explicitly override the
 service command to include `--root-allowed` as well as `/src /dst`.
@@ -282,10 +301,17 @@ For development, open the repository in its Dev Container, or build
 `/work`. The launcher installs `.[dev]` into `/work/.venv` without clearing an
 existing environment. The developer commands in `tools.sh` use this workspace.
 
+Idle extracted tracks are retained for at least 60 seconds and twice their
+track duration, whichever is longer. Preloading starts halfway through a track.
+This avoids short fixed lifetimes during playback, but retains scratch data
+longer for long tracks; metadata scans still incur the extraction costs described
+above. Active references are never evicted, and failed/stale releases do not
+underflow reference counts.
+
 The validation workflow tests Python 3.8/3.13, builds an sdist and a wheel from
 it, tests both installed CLI entrypoints, and builds/smoke-tests both Docker
-images, including a temporary FUSE read/FLAC-integrity test in the development
-container. No production music library or mount is used by these checks.
+images. Temporary FUSE tests run against both runtime and development images,
+including FLAC/WAVE integrity and a symlinked source root. No production music library or mount is used by these checks.
 To run that opt-in smoke test locally with FLAC 1.5.0 and FUSE permissions:
 
 ```sh
