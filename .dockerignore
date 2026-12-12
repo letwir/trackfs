@@ -12,3 +12,9 @@ devcontainer-local.json
 .devcontainer/devcontainer-local.json
 .pi
 .pi-lens
+*.py[cod]
+*.tar
+*.gz
+*.tgz
+*.zip
+buildimage.sh

@@ -56,13 +56,28 @@ jobs:
           TRACKFS_GID: "1000"
           SRC_PATH: /tmp/trackfs-source
           DST_PATH: /tmp/trackfs-mount
-        run: docker compose config --quiet
+          SRC_ROOT: /tmp/trackfs-library
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml \
+            -f docker-compose.symlinks.yml config --quiet
       - name: Build and smoke-test the runtime image
         run: |
           docker build --progress=plain -t trackfs:test .
           docker run --rm trackfs:test --help
           docker run --rm --entrypoint flac trackfs:test --version \
             | grep -F 'flac 1.5.0'
+          docker image inspect trackfs:test \
+            --format 'Runtime image size: {{.Size}} bytes'
+          docker run --rm --entrypoint sh trackfs:test -c '
+            for tool in gcc git cmake pandoc doxygen; do
+              if command -v "$tool"; then exit 1; fi
+            done'
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+            --security-opt apparmor:unconfined -e TRACKFS_FUSE_SMOKE=1 \
+            -v "$PWD:/work:ro" --entrypoint python trackfs:test \
+            -m unittest discover -s /work/tests -v
       - name: Build and test the development image
         run: |
           docker build --progress=plain -f Dockerfile.dev -t trackfs:dev-test .

@@ -12,11 +12,12 @@
 
 from __future__ import print_function, absolute_import, division
 
+import errno
 import os
 from dataclasses import dataclass, field
 from threading import RLock
 
-from fuse import Operations
+from fuse import Operations, FuseOSError
 
 from . import fusepath
 from . import albuminfo
@@ -43,7 +44,7 @@ class TrackFSOps(Operations):
                  title_length=fusepath.DEFAULT_MAX_TITLE_LEN,
                  tags_ignored=albuminfo.DEFAULT_IGNORE_TAGS_REX
                  ):
-        self.root = os.path.realpath(root)
+        self.root = os.path.abspath(root)
         self.keep_flac = keep_album
         self.tracks = TrackManager()
         self._open_files = {}
@@ -57,7 +58,8 @@ class TrackFSOps(Operations):
         albuminfo.init(tags_ignored)
 
     def __call__(self, op, path, *args):
-        return super(TrackFSOps, self).__call__(op, self.root + path, *args)
+        source_path = os.path.join(self.root, path.lstrip(os.sep))
+        return super(TrackFSOps, self).__call__(op, source_path, *args)
 
     def _fusepath(self, path):
         return self._fusepath_factory.from_vpath(path)
@@ -66,16 +68,25 @@ class TrackFSOps(Operations):
         log.info(f"getattr for ({path}) [{fh}]")
         fp = self._fusepath(path)
         log.debug(fp)
-        st = os.lstat(fp.source)
+        source = fp.source
+        # The mounted root must be a directory, even when its source is a link.
+        # Preserve ordinary directory symlinks below it for normal readlink behavior.
+        if os.path.abspath(source) == self.root:
+            st = os.stat(source)
+        else:
+            st = os.lstat(source)
         result = dict((key, getattr(st, key)) for key in (
             'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
             'st_nlink', 'st_size', 'st_uid'))
 
         if (fp.is_track):
             # If it's one of the FlacTrackFS track paths,
-            # we need to adjust the file size to be roughly
-            # appropriate for the individual track.
+            # Report the exact generated size so kernel reads cannot be truncated.
             result['st_size'] = self.tracks.estimate_track_file_size(path, fp)
+            # This is a workaround for a bug in FUSE that causes
+            # the file to be reported as non-existent if the link count is 0.
+            if result['st_nlink'] == 0:
+                result['st_nlink'] = 1
 
         return result
 
@@ -87,13 +98,18 @@ class TrackFSOps(Operations):
         log.info(f'open file "{path}"')
         # We don't want FlacTrackFS messing with actual data.
         # Only allow Read-Only access.
-        if (flags & os.O_ACCMODE) != os.O_RDONLY:
-            raise ValueError('Can only open files read-only.')
+        if flags & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            raise FuseOSError(errno.EROFS)
         fp = self._fusepath(path)
-        if fp.is_track:
-            path = self.tracks.prepare_track(path, fp)
-        log.debug(f'file to open = "{path}"')
-        fh = os.open(path, flags, *args, **pargs)
+        open_path = self.tracks.prepare_track(path, fp) if fp.is_track else path
+        log.debug(f'file to open = "{open_path}"')
+        try:
+            fh = os.open(open_path, flags, *args, **pargs)
+        except OSError as error:
+            if fp.is_track:
+                # The registry is keyed by the virtual path, not the scratch file.
+                self.tracks.release_track(path, fp)
+            raise FuseOSError(error.errno or errno.EIO) from error
         self._open_files[fh] = OpenFileInfo()
         log.debug(f'opened file file to open = "{path}" with fh [{fh}]')
         return fh
@@ -119,18 +135,38 @@ class TrackFSOps(Operations):
         log.info(f'release [{fh}] ({path})')
         del self._open_files[fh]
         fp = self._fusepath(path)
-        if fp.is_track:
-            self.tracks.release_track(path, fp)
-        return os.close(fh)
+        try:
+            if fp.is_track:
+                self.tracks.release_track(path, fp)
+        finally:
+            os.close(fh)
 
     def readdir(self, path, fh):
         log.info(f'readdir [{fh}] ({path})')
         return self._fusepath(path).readdir()
 
-    def readlink(self, path, *args, **pargs):
+    # fusepy's ENOENT-only placeholder is inferred as NoReturn, not a contract.
+    def readlink(self, path, *args, **pargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         log.info(f'readlink ({path})')
         path = self._fusepath(path).source
-        return os.readlink(path, *args, **pargs)
+        target = os.readlink(path, *args, **pargs)
+
+        if os.path.isabs(target):
+            target_relative = self._relative_source_path(target)
+            parent_relative = self._relative_source_path(os.path.dirname(path))
+            if target_relative is not None and parent_relative is not None:
+                # Compare in the virtual root namespace, not between an alias
+                # root and its canonical target (which would escape the mount).
+                return os.path.relpath(target_relative, parent_relative)
+
+        return target
+
+    def _relative_source_path(self, path):
+        resolved = os.path.abspath(path)
+        for candidate in (self.root, os.path.realpath(self.root)):
+            if os.path.commonpath((candidate, resolved)) == candidate:
+                return os.path.relpath(resolved, candidate)
+        return None
 
     def statfs(self, path):
         log.info(f'statfs ({path})')

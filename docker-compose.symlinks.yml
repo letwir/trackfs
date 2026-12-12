@@ -1,0 +1,9 @@
+# Optional: make absolute source symlink targets reachable at their host paths.
+# SRC_ROOT must be a narrow library parent directory, never the host root.
+services:
+  trackfs:
+    volumes:
+      - type: bind
+        source: "${SRC_ROOT:?Set SRC_ROOT to the library parent}"
+        target: "${SRC_ROOT:?Set SRC_ROOT to the library parent}"
+        read_only: true
