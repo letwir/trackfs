@@ -6,9 +6,10 @@ RUN sh /tmp/build-flac.sh "$FLAC_VERSION"
 
 # Compilers and Python build dependencies never enter the runtime image.
 FROM python:3.13-alpine AS app-builder
-RUN apk add --no-cache build-base linux-headers
+RUN apk add --no-cache build-base linux-headers cargo rust
 WORKDIR /app
-COPY pyproject.toml setup.py VERSION README.md LICENSE.md ./
+COPY pyproject.toml setup.py VERSION README.md LICENSE.md MANIFEST.in Cargo.toml Cargo.lock ./
+COPY src ./src
 COPY trackfs ./trackfs
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/python -m pip install --no-cache-dir . \

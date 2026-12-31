@@ -1,0 +1,12 @@
+[package]
+name = "trackfs-plan"
+version = "0.2.8"
+edition = "2021"
+rust-version = "1.74"
+description = "Plan exclusive sample boundaries from absolute 75 Hz CUE frames"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/letwir/trackfs"
+
+[[bin]]
+name = "trackfs-plan"
+path = "src/main.rs"

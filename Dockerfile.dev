@@ -4,7 +4,7 @@ ARG FLAC_VERSION=1.5.0
 COPY docker/build-flac.sh /tmp/build-flac.sh
 RUN sh /tmp/build-flac.sh "$FLAC_VERSION" && rm /tmp/build-flac.sh
 
-RUN apk add --no-cache build-base linux-headers git bash libffi-dev openssl-dev fuse-dev \
+RUN apk add --no-cache build-base linux-headers cargo rust git bash libffi-dev openssl-dev fuse-dev \
     && python -m pip install --no-cache-dir build twine
 
 ENV FUSE_LIBRARY_PATH=/usr/lib/libfuse.so.2

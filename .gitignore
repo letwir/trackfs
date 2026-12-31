@@ -23,3 +23,6 @@ buildimage.sh
 *.gz
 *.tgz
 *.zip
+
+# Rust build artifacts (keep Cargo.lock for reproducible installs).
+/target/

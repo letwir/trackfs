@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=66.1", "wheel"]
+requires = ["setuptools>=66.1", "wheel", "setuptools-rust>=1.9,<2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -31,3 +31,7 @@ include = ["trackfs*"]
 
 [tool.setuptools.dynamic]
 version = {file = ["VERSION"]}
+
+[[tool.setuptools-rust.bins]]
+target = "trackfs-plan"
+path = "Cargo.toml"

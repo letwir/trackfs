@@ -5,6 +5,7 @@ venv
 *.egg-info
 build
 dist
+target
 .pypirc
 .env
 devcontainer-local
