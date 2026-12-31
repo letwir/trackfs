@@ -34,10 +34,10 @@ def main(foreground=True, allow_other=True):
         )
     )
     parser.add_argument(
-        '-i', '--ignore-tags', dest='ignore', default='CUE_TRACK.*|COMMENT',
+        '-i', '--ignore-tags', dest='ignore', default='CUE_TRACK.*',
         help=(
             'A regular expression for tags that will not be '
-            'copied to the track FLACs (default: "CUE_TRACK.*|COMMENT")'
+            'copied to the track FLACs (default: "CUE_TRACK.*"; CUESHEET is always excluded)'
         )
     )
     parser.add_argument(

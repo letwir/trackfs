@@ -196,7 +196,7 @@ class Track:
     def tags(self):
         return TagTools.object_tags(self,
                                     {'artists': 'artists', 'composers': 'composers',
-                                     'title': 'title', 'num': 'tracknumber'})
+                                     'title': 'title', 'num': 'tracknumber', 'isrc': 'isrc'})
 
 
 @dataclass(frozen=True)
@@ -258,6 +258,14 @@ class Time:
 
     def seconds(self):
         return (60.0 * self.mm) + self.ss + (self.ff / 75.0)
+
+    def samples(self, sample_rate: int) -> int:
+        """Floor a CD-frame boundary once, without floating-point rounding.
+
+        Adjacent tracks must use the same absolute boundary, especially when
+        the sample rate is not divisible by 75.
+        """
+        return ((self.mm * 60 + self.ss) * 75 + self.ff) * sample_rate // 75
 
     def flac_time(self):
         return f'{self.mm:02d}:{self.ss:02d}.{int(100.0 / 75.0 * self.ff):02d}'

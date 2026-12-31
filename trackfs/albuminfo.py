@@ -20,7 +20,7 @@ from . import cuesheet
 
 log = logging.getLogger(__name__)
 
-DEFAULT_IGNORE_TAGS_REX = re.compile('CUE_TRACK.*|COMMENT')
+DEFAULT_IGNORE_TAGS_REX = re.compile('CUE_TRACK.*')
 
 
 class AlbumInfo:
@@ -105,11 +105,8 @@ class AlbumInfo:
         tags = {}
         for (k, v) in (meta.tags if meta.tags else {}):
             k = k.upper()
-            # skip multi-line tags
-            if len(v.splitlines()) != 1:
-                continue
-            # skip _IGNORE_TAGS
-            if AlbumInfo.IGNORE_TAGS_REX.match(k):
+            # An album's embedded cue sheet is invalid for an extracted track.
+            if k == 'CUESHEET' or AlbumInfo.IGNORE_TAGS_REX.match(k):
                 continue
             if k not in tags: tags[k] = []
             tags[k].append(v)
@@ -140,9 +137,9 @@ class AlbumInfo:
 
         if 'TRACKTOTAL' not in tags:
             tags['TRACKTOTAL'] = [str(len(self.tracks()))]
-        if 'COMPOSER' not in tags and 'ARTIST' in tags:
-            tags['COMPOSER'] = tags['ARTIST']
-        return tags
+        # Apply user exclusions after CUE overrides and album fallbacks too.
+        return {k: vs for k, vs in tags.items()
+                if k != 'CUESHEET' and not AlbumInfo.IGNORE_TAGS_REX.match(k)}
 
 
 def init(ignore):

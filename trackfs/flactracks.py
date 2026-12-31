@@ -23,6 +23,7 @@ from threading import Condition, RLock, Thread
 from typing import Dict, Optional, Tuple, Union
 
 import psutil
+from mutagen.flac import FLAC
 
 from . import albuminfo
 from .cuesheet import Track
@@ -183,7 +184,7 @@ class TrackManager:
     def _tag_as_flac_arg(tag_name, tag_value):
         # for whatever weird reason quote has a problem with some values if
         # not casted into str before
-        # embedded tag were found to contain leading/trailing whitespace, so we strip them here too
+        # Preserve the WAVE encoder's existing command-line tag normalization.
         return f"--tag={shlex.quote(str(tag_name).strip())}={shlex.quote(str(tag_value).strip())}"
 
     @staticmethod
@@ -225,29 +226,22 @@ class TrackManager:
         track = album_info.track(fp.num)
         if track is None or track.start is None or track.end is None:
             raise FlacSplitException(f'missing track or timestamps for "{path}"')
+        source_info = album_info.meta.info
+        start = track.start.samples(source_info.sample_rate)
+        # The final end is STREAMINFO's sample count, not a CD-frame-rounded
+        # duration. Floor intermediate absolute boundaries, never durations.
+        end = (source_info.total_samples if track is album_info.tracks()[-1]
+               else track.end.samples(source_info.sample_rate))
+        if not 0 <= start < end <= source_info.total_samples:
+            raise FlacSplitException(f'invalid sample boundaries for "{path}": {start}..{end}')
         track_file = self._new_temp_filename()
-        picture_file = None
         try:
-            picture_file = self._new_temp_filename()
-            metaflac_cmd = ['metaflac', f'--export-picture-to={picture_file}', fp.source]
-            rc = run(metaflac_cmd, stdout=None, stderr=DEVNULL).returncode
-            picture_args = []
-            if rc == 0:
-                # FLAC 1.5.0 cannot infer a MIME type from a temporary filename.
-                pictures = getattr(album_info.meta, 'pictures', [])
-                picture = pictures[0] if pictures else None
-                if picture is not None:
-                    dimensions = f'{picture.width}x{picture.height}x{picture.depth}/{picture.colors}'
-                    picture_args = [f'--picture=|{picture.mime}|{picture.desc}|{dimensions}|{picture_file}']
-                else:
-                    log.warning(f'could not determine embedded picture MIME type for "{fp.source}"')
-            else:
-                local_art = self._find_album_art(fp)
-                if local_art:
-                    picture_args = [f'--picture={local_art}']
-
-            decode_cmd = ['flac', '-dscF', f'--skip={track.start.flac_time()}', f'--until={track.end.flac_time()}', fp.source]
-            encode_cmd = ['flac', '-sf0j', cpu_cores, *shlex.split(self.track_tags_as_flac_args(album_info, fp.num)), *picture_args, '-o', track_file, '-']
+            pictures = album_info.meta.pictures
+            local_art = self._find_album_art(fp) if not pictures else None
+            picture_args = [f'--picture={local_art}'] if local_art else []
+            # Do not use -F (decode through errors): damaged input must fail.
+            decode_cmd = ['flac', '-dsc', f'--skip={start}', f'--until={end}', fp.source]
+            encode_cmd = ['flac', '-sf0j', cpu_cores, *picture_args, '-o', track_file, '-']
             log.debug(f'extracting track with commands: {decode_cmd!r} | {encode_cmd!r}')
             with Popen(decode_cmd, stdout=PIPE, stderr=DEVNULL) as decoder:
                 assert decoder.stdout is not None
@@ -259,14 +253,24 @@ class TrackManager:
                 decode_rc = decoder.wait()
             if encoded.returncode != 0 or decode_rc != 0:
                 raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
-            self._add(path, track_file, track.duration.seconds())
+            # Vorbis comments are not command-line strings: preserve duplicate
+            # values, newlines, whitespace and Unicode verbatim with mutagen.
+            output = FLAC(track_file)
+            if output.info.total_samples != end - start:
+                raise FlacSplitException(
+                    f'wrong sample count for track #{fp.num} from file "{fp.source}": '
+                    f'expected {end - start}, got {output.info.total_samples}')
+            output.clear()
+            for name, values in album_info.track_tags(fp.num).items():
+                output[name] = [str(value) for value in values]
+            for picture in pictures:
+                output.add_picture(picture)
+            output.save()
+            self._add(path, track_file, (end - start) / source_info.sample_rate)
             return track_file
         except Exception:
             self._remove_temp_file(track_file)
             raise
-        finally:
-            if picture_file is not None:
-                self._remove_temp_file(picture_file)
 
     def _extract_wave_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
         """Extract WAVE frames, encode them, and always remove the intermediate file."""
