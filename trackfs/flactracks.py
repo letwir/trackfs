@@ -7,25 +7,28 @@
 # See https://github.com/andresch/trackfs for details.
 #
 
+# Keep typing aliases compatible with the supported Python 3.8 runtime.
+# ruff: noqa: UP006, UP007, UP035, UP045
+import logging
 import os
 import shlex
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from math import trunc
+from subprocess import DEVNULL, PIPE, Popen, run
+from tempfile import mkstemp
+from threading import Condition, RLock, Thread
+from typing import Dict, Optional, Tuple, Union
+
 import psutil
 
-from dataclasses import dataclass, field
-from math import trunc
-from tempfile import mkstemp
-from subprocess import DEVNULL, run
-from concurrent.futures import ThreadPoolExecutor
-from typing import Tuple, Dict, Optional
-from threading import RLock, Thread
-
 from . import albuminfo
-from .fusepath import FusePath
 from .cuesheet import Track
+from .fusepath import FusePath
 
-import logging
+FilePath = Union[str, os.PathLike]
 
 log = logging.getLogger(__name__)
 # CPU論理コア数の格納。
@@ -37,9 +40,11 @@ class FlacSplitException(Exception):
 
 @dataclass(frozen=True)
 class TrackInfo:
-    temp_file_path: os.PathLike
+    temp_file_path: FilePath
     ref_count: int = 1
     last_accessed: float = field(default_factory=time.time)
+    duration: float = 0.0
+    size_bytes: int = 0
 
 
 class TrackManager:
@@ -55,88 +60,131 @@ class TrackManager:
     """
 
     DEFAULT_TEMP_FILE_TTL = 60
+    DEFAULT_CACHE_MAX_BYTES = 1024 * 1024 * 1024
+    # Include running checks in the limit; never let read traffic build an
+    # unbounded ThreadPoolExecutor queue while converters or storage are slow.
+    MAX_PRELOAD_CHECKS = 64
     # We should keep the lead time big enough, as the calculation of the
     # remaining track time is based on percentage of file-size
     DEFAULT_PRELOAD_LEAD_TIME = DEFAULT_TEMP_FILE_TTL // 2
 
     def __init__(self) -> None:
         self.rwlock: RLock = RLock()
-        self.registry: Dict[os.PathLike, TrackInfo or None] = {}
+        self.track_ready = Condition(self.rwlock)
+        self.registry: Dict[FilePath, Optional[TrackInfo]] = {}
         self.preload_pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="preload")
-        self.preloaded_next_tracks: Dict[os.PathLike, FusePath] = {}
-        self.preload_lead_time: int = TrackManager.DEFAULT_PRELOAD_LEAD_TIME
+        self.preloaded_next_tracks: Dict[FilePath, FusePath] = {}
+        self.pending_preloads = set()
+        self.queued_preload_checks = set()
+        # Default to half the track duration; allow an explicit legacy override.
+        self.preload_lead_time: Optional[float] = None
         self.temp_file_ttl: int = TrackManager.DEFAULT_TEMP_FILE_TTL
+        self.cache_max_bytes = self.DEFAULT_CACHE_MAX_BYTES
+        self._cleanup_thread: Optional[Thread] = None
 
-    def _add(self, key: os.PathLike, track_file: os.PathLike) -> None:
+    def _add(self, key: FilePath, track_file: FilePath, duration: float = 0.0) -> None:
+        try:
+            size = os.stat(track_file).st_size
+        except OSError as exc:
+            raise FlacSplitException(f'cannot cache generated track "{key}"') from exc
         with self.rwlock:
-            self.registry[key] = TrackInfo(track_file)
+            self.registry[key] = TrackInfo(track_file, duration=duration, size_bytes=size)
+            self._cleanup_cache()
+            self.track_ready.notify_all()
+            if self._cleanup_thread is None:
+                self._cleanup_thread = Thread(target=self._cleanup, name="track-cache", daemon=True)
+                self._cleanup_thread.start()
 
-        def cleanup():
-            still_in_use = True
-            while still_in_use:
-                with self.rwlock:
-                    info = self.registry.get(key)
-                if info is None:
-                    return
-                if info.ref_count <= 0 and (time.time() - info.last_accessed > self.temp_file_ttl):
-                    still_in_use = False
-                else:
-                    time.sleep(self.temp_file_ttl / 2)
-            log.debug(f'delete track "{key}"')
-            with self.rwlock:
-                self.registry.pop(key, None)
+    def _cleanup_cache(self) -> None:
+        """Expire idle files and enforce the byte budget, never evicting a user.
+
+        The budget covers published cache files. Active tracks and converter
+        scratch files can temporarily exceed it. Idle files are LRU victims
+        even before their normal TTL when a metadata scan fills the cache.
+        """
+        with self.rwlock:
+            available = [(key, info) for key, info in self.registry.items() if info is not None]
+            total = sum(info.size_bytes for _, info in available)
+            now = time.time()
+            idle = sorted((item for item in available if item[1].ref_count <= 0),
+                          key=lambda item: item[1].last_accessed)
+            for key, info in idle:
+                expired = now - info.last_accessed > max(self.temp_file_ttl, 2 * info.duration)
+                if not expired and total <= self.cache_max_bytes:
+                    continue
+                # Keep deletion atomic with reference acquisition. Remove the
+                # registry entry only after unlink succeeds, so errors can retry.
+                try:
+                    self._remove_temp_file(info.temp_file_path)
+                except OSError:
+                    log.exception(f'could not delete cached track "{key}"')
+                    continue
+                del self.registry[key]
+                total -= info.size_bytes
+
+    def _cleanup(self) -> None:
+        # One lazy worker per manager, rather than one sleeping thread for each
+        # track produced during a large library scan. Exit when the cache drains.
+        with self.track_ready:
             try:
-                os.remove(info.temp_file_path)
-            except FileNotFoundError:
-                pass
+                while self.registry:
+                    self._cleanup_cache()
+                    if not self.registry:
+                        break
+                    self.track_ready.wait(timeout=max(0.01, self.temp_file_ttl / 2))
+            finally:
+                self._cleanup_thread = None
 
-        Thread(target=cleanup, daemon=True).start()
-
-    def _is_unregistered(self, key: os.PathLike) -> bool:
+    def _is_unregistered(self, key: FilePath) -> bool:
         """Is the track at the given key not yet registered?"""
         with self.rwlock:
             return key not in self.registry
 
-    def _announce(self, key: os.PathLike) -> None:
+    def _announce(self, key: FilePath) -> None:
         """Announce that a new track will get processed soon"""
         with self.rwlock:
             self.registry[key] = None
 
-    def _is_announced(self, key: os.PathLike) -> bool:
+    def _is_announced(self, key: FilePath) -> bool:
         """Is the track registered, but not yet processed?"""
         with self.rwlock:
             # default value "" for get ensures that we don't
             # treat unknown tracks as announced
             return self.registry.get(key, "") is None
 
-    def _is_registered(self, key: os.PathLike) -> bool:
+    def _is_registered(self, key: FilePath) -> bool:
         with self.rwlock:
             return isinstance(self.registry.get(key), TrackInfo)
 
-    def _change_usage(self, key: os.PathLike, delta: int) -> TrackInfo:
+    def _change_usage(self, key: FilePath, delta: int) -> TrackInfo:
         with self.rwlock:
-            info = self.registry[key]
-            info = TrackInfo(info.temp_file_path, info.ref_count + delta, time.time())
+            info = self[key]
+            info = replace(info, ref_count=info.ref_count + delta, last_accessed=time.time())
             self.registry[key] = info
         return info
 
-    def __getitem__(self, key: os.PathLike) -> TrackInfo:
+    def __getitem__(self, key: FilePath) -> TrackInfo:
         with self.rwlock:
-            return self.registry[key]
+            info = self.registry[key]
+            if info is None:
+                raise RuntimeError(f'track "{key}" is not ready')
+            return info
 
-    def get(self, key: os.PathLike, default: TrackInfo = None) -> TrackInfo:
+    def get(self, key: FilePath, default: Optional[TrackInfo] = None) -> Optional[TrackInfo]:
         with self.rwlock:
             return self.registry.get(key, default)
 
-    def __delitem__(self, key: os.PathLike) -> None:
+    def __delitem__(self, key: FilePath) -> None:
         with self.rwlock:
             del self.registry[key]
+            self.track_ready.notify_all()
 
     @staticmethod
     def _tag_as_flac_arg(tag_name, tag_value):
         # for whatever weird reason quote has a problem with some values if
         # not casted into str before
-        return f"--tag={shlex.quote(str(tag_name))}={shlex.quote(str(tag_value))}"
+        # embedded tag were found to contain leading/trailing whitespace, so we strip them here too
+        return f"--tag={shlex.quote(str(tag_name).strip())}={shlex.quote(str(tag_value).strip())}"
 
     @staticmethod
     def track_tags_as_flac_args(album_info, num):
@@ -146,7 +194,7 @@ class TrackManager:
         return ' '.join([TrackManager._tag_as_flac_arg(k, v) for k, vs in tags.items() for v in vs])
 
     @staticmethod
-    def _new_temp_filename() -> os.PathLike:
+    def _new_temp_filename() -> str:
         (fh, temp_file) = mkstemp()
         # we don't want to process the file in python; just want a unique filename
         # that we let flac write the track into
@@ -155,168 +203,155 @@ class TrackManager:
         return temp_file
 
     @staticmethod
-    def _find_album_art(fp: FusePath) -> Optional[os.PathLike]:
+    def _remove_temp_file(path: FilePath) -> None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            log.debug(f'temporary file already removed: "{path}"')
+
+    @staticmethod
+    def _find_album_art(fp: FusePath) -> Optional[FilePath]:
         for fn in [
             fp.source_root+".jpg",
             os.path.join(os.path.dirname(fp.source_root), 'folder.jpg')
         ]:
-            if os.path.exists(fn): return fn
+            if os.path.exists(fn):
+                return fn
         return None
 
-    def _extract_flac_track(self, path: os.PathLike, fp: FusePath, album_info: albuminfo.AlbumInfo) -> os.PathLike:
-        """creates a real file for a given virtual track file
-
-        extracts the track from the underlying FLAC+CUE file into
-        a temporary file and then opens the temporary file"""
+    def _extract_flac_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
+        """Extract and encode a track without interpreting filenames as shell code."""
         log.info(f'open track "{path}"')
-
-        track_file = self._new_temp_filename()
-
-        # extract picture from flac if available
-        picture_file = self._new_temp_filename()
-        metaflac_cmd = f'metaflac --export-picture-to="{picture_file}" "{fp.source}"'
-        log.debug(f'extracting picture with command: "{metaflac_cmd}"')
-        rc = run(metaflac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        picture_arg = ""
-        if rc == 0:
-            # The temporary file has no extension, so flac 1.5.0 cannot infer
-            # its MIME type from the path. Pass the MIME type from the source
-            # FLAC explicitly using flac's pipe-delimited picture syntax.
-            pictures = getattr(album_info.meta, "pictures", [])
-            picture = pictures[0] if pictures else None
-            if picture is not None:
-                picture_info = (
-                    f"{picture.width}x{picture.height}x{picture.depth}/{picture.colors}"
-                )
-                picture_arg = (
-                    f' --picture="|{picture.mime}|{picture.desc}|'
-                    f'{picture_info}|{picture_file}"'
-                )
-            else:
-                log.warning(f'could not determine embedded picture MIME type for "{fp.source}"')
-        else:
-            local_album_art = self._find_album_art(fp)
-            if local_album_art:
-                picture_arg = f' --picture="{local_album_art}"'
-
         track = album_info.track(fp.num)
-        #  flac1.5.0に最適化
-        #  decodeに" --cue=[#.#][-[#.#]] " //Set the beginning and ending cuepoints to decodeを利用したい
-        #  encodeにマルチスレッド機能を仮実装 " -j XX "
-        #  論理コアをpsutilで取得して使っている。
-        flac_cmd = (
-            f'flac -dscF --skip={track.start.flac_time()}'
-            f'  --until={track.end.flac_time()} "{fp.source}" '
-            f'| flac -sf0j {cpu_cores}'
-            f'  {self.track_tags_as_flac_args(album_info,fp.num)}{picture_arg} -o {track_file} -'
-        )
-        log.debug(f'extracting track with command: "{flac_cmd}"')
-        rc = run(flac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        os.remove(picture_file)
-        with self.rwlock:
-            if rc != 0:
-                err_msg = f'failed to extract track #{fp.num} from file "{fp.source}"'
-                log.error(err_msg)
-                os.remove(track_file)
-                del self[path]
-                raise FlacSplitException(err_msg)
+        if track is None or track.start is None or track.end is None:
+            raise FlacSplitException(f'missing track or timestamps for "{path}"')
+        track_file = self._new_temp_filename()
+        picture_file = None
+        try:
+            picture_file = self._new_temp_filename()
+            metaflac_cmd = ['metaflac', f'--export-picture-to={picture_file}', fp.source]
+            rc = run(metaflac_cmd, stdout=None, stderr=DEVNULL).returncode
+            picture_args = []
+            if rc == 0:
+                # FLAC 1.5.0 cannot infer a MIME type from a temporary filename.
+                pictures = getattr(album_info.meta, 'pictures', [])
+                picture = pictures[0] if pictures else None
+                if picture is not None:
+                    dimensions = f'{picture.width}x{picture.height}x{picture.depth}/{picture.colors}'
+                    picture_args = [f'--picture=|{picture.mime}|{picture.desc}|{dimensions}|{picture_file}']
+                else:
+                    log.warning(f'could not determine embedded picture MIME type for "{fp.source}"')
             else:
-                self._add(path, track_file)
+                local_art = self._find_album_art(fp)
+                if local_art:
+                    picture_args = [f'--picture={local_art}']
 
-        return track_file
+            decode_cmd = ['flac', '-dscF', f'--skip={track.start.flac_time()}', f'--until={track.end.flac_time()}', fp.source]
+            encode_cmd = ['flac', '-sf0j', cpu_cores, *shlex.split(self.track_tags_as_flac_args(album_info, fp.num)), *picture_args, '-o', track_file, '-']
+            log.debug(f'extracting track with commands: {decode_cmd!r} | {encode_cmd!r}')
+            with Popen(decode_cmd, stdout=PIPE, stderr=DEVNULL) as decoder:
+                assert decoder.stdout is not None
+                try:
+                    encoded = run(encode_cmd, stdin=decoder.stdout, stdout=None, stderr=DEVNULL)
+                finally:
+                    # Closing our copy also prevents a blocked decoder if encoding fails.
+                    decoder.stdout.close()
+                decode_rc = decoder.wait()
+            if encoded.returncode != 0 or decode_rc != 0:
+                raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+            self._add(path, track_file, track.duration.seconds())
+            return track_file
+        except Exception:
+            self._remove_temp_file(track_file)
+            raise
+        finally:
+            if picture_file is not None:
+                self._remove_temp_file(picture_file)
 
-    def _extract_wave_track(self, path: os.PathLike, fp: FusePath, album_info: albuminfo.AlbumInfo) -> os.PathLike:
-        """creates a real file for a given virtual track file
-
-        extracts the track from the underlying WAVE  file and associated CUE-Sheet into
-        a temporary file and then opens the temporary file"""
+    def _extract_wave_track(self, path: FilePath, fp: FusePath, album_info: albuminfo.AlbumInfo) -> FilePath:
+        """Extract WAVE frames, encode them, and always remove the intermediate file."""
         log.info(f'open track "{path}"')
-
-        track_file = self._new_temp_filename()
-
         track = album_info.track(fp.num)
+        if track is None or track.start is None or track.end is None:
+            raise FlacSplitException(f'missing track or timestamps for "{path}"')
+        track_file = self._new_temp_filename()
+        wave_track_file = None
+        try:
+            wave_track_file = self._new_temp_filename()
+            with wave.open(fp.source, 'r') as wav_in:
+                params = wav_in.getparams()
+                wav_in.setpos(trunc(track.start.seconds() * params.framerate))
+                nframes = trunc(track.duration.seconds() * params.framerate)
+                with wave.open(wave_track_file, 'w') as wav_out:
+                    wav_out.setparams((params.nchannels, params.sampwidth, params.framerate, nframes, params.comptype, params.compname))
+                    while nframes > 0:
+                        frames = min(nframes, 512 * 1025)
+                        wav_out.writeframes(wav_in.readframes(frames))
+                        nframes -= frames
 
-        # search for album-art in same directory
-        local_album_art = self._find_album_art(fp)
-        if local_album_art:
-            picture_arg = f' --picture="{local_album_art}"'
-        else:
-            picture_arg = ""
+            local_art = self._find_album_art(fp)
+            picture_args = [f'--picture={local_art}'] if local_art else []
+            flac_cmd = ['flac', '-sf0j', cpu_cores, *shlex.split(self.track_tags_as_flac_args(album_info, fp.num)), *picture_args, '-o', track_file, wave_track_file]
+            log.debug(f'extracting track with command: {flac_cmd!r}')
+            if run(flac_cmd, stdout=None, stderr=DEVNULL).returncode != 0:
+                raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+            self._add(path, track_file, track.duration.seconds())
+            return track_file
+        except Exception:
+            self._remove_temp_file(track_file)
+            raise
+        finally:
+            if wave_track_file is not None:
+                self._remove_temp_file(wave_track_file)
 
-        wave_track_file = self._new_temp_filename()
-        with wave.open(fp.source, 'r') as wav_in:
-            params = wav_in.getparams()
-            wav_in.setpos(trunc(track.start.seconds() * params.framerate))
-            nframes = trunc(track.duration.seconds() * params.framerate)
-            with wave.open(wave_track_file, 'w') as wav_out:
-                out_params = (params.nchannels, params.sampwidth, params.framerate,
-                                nframes, params.comptype, params.compname)
-                wav_out.setparams(out_params)
-                chunk_size = 512*1025
-                while nframes > 0:
-                    frames = min(nframes, chunk_size)
-                    wav_out.writeframes(wav_in.readframes(frames))
-                    nframes -= frames
-
-        flac_cmd = (
-            f'flac -sf0j {cpu_cores}'
-            f'  {self.track_tags_as_flac_args(album_info, fp.num)}{picture_arg} -o "{track_file}" "{wave_track_file}"'
-        )
-        log.debug(f'extracting track with command: "{flac_cmd}"')
-        rc = run(flac_cmd, shell=True, stdout=None, stderr=DEVNULL).returncode
-        with self.rwlock:
-            if rc != 0:
-                err_msg = f'failed to extract track #{fp.num} from file "{fp.source}"'
-                log.error(err_msg)
-                os.remove(track_file)
-                del self[path]
-                raise FlacSplitException(err_msg)
-            else:
-                self._add(path, track_file)
-
-        return track_file
-
-    def prepare_track(self, path: os.PathLike, fp: FusePath) -> os.PathLike:
+    def prepare_track(self, path: FilePath, fp: FusePath) -> FilePath:
         log.info(f'prepare track "{path}"')
         assert fp.is_track
-        ready_to_process = False
-        while not ready_to_process:
-            with self.rwlock:
+        with self.track_ready:
+            while True:
                 if self._is_unregistered(path):
-                    ready_to_process = True
                     self._announce(path)
-                elif self._is_registered(path):
-                    # we already have cached that track =>
-                    # register additional usage
+                    break
+                if self._is_registered(path):
+                    # Acquire the reference before cleanup can expire the file.
                     return self._change_usage(path, +1).temp_file_path
+                # Release rwlock while another opener extracts this track.
+                # Completion and failure both notify, without polling latency.
+                self.track_ready.wait()
+        try:
+            album_info = albuminfo.get(fp.source)
+            audio_format = album_info.format()
+            if audio_format == 'WAVE':
+                return self._extract_wave_track(path, fp, album_info)
+            elif audio_format == 'FLAC':
+                return self._extract_flac_track(path, fp, album_info)
+            else:
+                err_msg = f'unexpected audio format "{audio_format}"; can\'t proceed'
+                log.error(err_msg)
+                raise FlacSplitException(err_msg)
+        except Exception:
+            with self.rwlock:
+                if self._is_announced(path):
+                    del self[path]
+            raise
 
-            # give other thread time to finish processing
-            time.sleep(0.5)
-        album_info = albuminfo.get(fp.source)
-        audio_format = album_info.format()
-        if audio_format == 'WAVE':
-            return self._extract_wave_track(path, fp, album_info)
-        elif audio_format == 'FLAC':
-            return self._extract_flac_track(path, fp, album_info)
-        else:
-            err_msg = f'unexpected audio format "{audio_format}"; can\'t proceed'
-            log.error(err_msg)
-            raise FlacSplitException(err_msg)
-
-    def release_track(self, path: os.PathLike, fp: FusePath):
+    def release_track(self, path: FilePath, fp: FusePath):
         log.info(f'release track "{path}"')
         assert fp.is_track
-        if self._change_usage(path, -1).ref_count == 0:
-            log.debug(f'check fo preloaded next track of "{path}"')
-            with self.rwlock:
-                next_track = self.preloaded_next_tracks.get(path, None)
+        with self.rwlock:
+            info = self.get(path)
+            if info is None or info.ref_count <= 0:
+                # Failed opens / stale releases must not underflow references.
+                return
+            if self._change_usage(path, -1).ref_count == 0:
+                next_track = self.preloaded_next_tracks.pop(path, None)
                 if next_track is not None:
                     log.debug(f'release preloaded next track of "{next_track.vpath}"')
                     self.release_track(next_track.vpath, next_track)
-                    del self.preloaded_next_tracks[path]
+            self._cleanup_cache()
 
     @staticmethod
-    def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Track or None, Track or None]:
+    def _find_this_and_next_track(album_info: albuminfo.AlbumInfo, num: int) -> Tuple[Optional[Track], Optional[Track]]:  # noqa: UP006, UP045 - Python 3.8 compatibility
         log.info(f'checking for subsequent track of track "{num}"')
         tracks = album_info.tracks()
         if tracks is not None:
@@ -328,8 +363,10 @@ class TrackManager:
             log.warning('could not find any tracks')
             return None, None
 
-    def _do_check_next_track(self, path: os.PathLike, fp: FusePath, offset: int) -> None:
+    def _do_check_next_track(self, path: FilePath, fp: FusePath, offset: int) -> None:
         log.info(f'_do_check_next_track: "{path}" [{offset}]')
+        if fp.num is None:
+            return
 
         album_info = albuminfo.get(fp.source)
         (track, next_track) = self._find_this_and_next_track(album_info, fp.num)
@@ -337,54 +374,84 @@ class TrackManager:
             log.debug(f'got last track: "{fp.num}"; no preload')
             return
 
-        file_size = os.stat(self[path].temp_file_path).st_size
+        with self.rwlock:
+            info = self.get(path)
+            # A queued check may run after the FUSE handle has been closed.
+            if info is None or info.ref_count <= 0:
+                return
+            file_size = os.stat(info.temp_file_path).st_size
         if track is None or file_size <= 0:
             return
         remaining_seconds = (1.0 - (float(offset) / float(file_size))) * track.duration.seconds()
-        if remaining_seconds > self.preload_lead_time:
-            log.debug(f'more than ~{self.preload_lead_time} seconds to play; no preload')
+        lead_time = self.preload_lead_time
+        if lead_time is None:
+            lead_time = track.duration.seconds() / 2
+        if remaining_seconds > lead_time:
+            log.debug(f'more than ~{lead_time} seconds to play; no preload')
             return
 
         with self.rwlock:
-            if self.preloaded_next_tracks.get(path, None) is not None:
-                log.debug(f'next track of "{path}" got preloaded in the meanwhile')
+            info = self.get(path)
+            if info is None or info.ref_count <= 0:
                 return
-            # mark as preloaded, so that we don't do it twice
-
+            if path in self.preloaded_next_tracks or path in self.pending_preloads:
+                log.debug(f'next track of "{path}" already preloaded or pending')
+                return
             log.debug(f'preloading next track "{next_track.num}"')
             next_fp = fp.for_other_track(
                 next_track.num, next_track.title, next_track.start, next_track.end,
             )
-            self.preloaded_next_tracks[path] = next_fp
+            self.pending_preloads.add(path)
 
-        # prepare next track and by that add a reference to it to keep it it cache
-        # for the lifetime if this track.
-        self.prepare_track(next_fp.vpath, next_fp)
+        try:
+            # Only publish references actually acquired by prepare_track.
+            # Extraction must not hold rwlock: it can wait on another worker.
+            self.prepare_track(next_fp.vpath, next_fp)
+            with self.rwlock:
+                info = self.get(path)
+                if info is not None and info.ref_count > 0:
+                    self.preloaded_next_tracks[path] = next_fp
+                else:
+                    # The originating handle closed while extraction was running.
+                    self.release_track(next_fp.vpath, next_fp)
+        except Exception:
+            log.exception(f'failed to preload next track of "{path}"')
+            raise
+        finally:
+            with self.rwlock:
+                self.pending_preloads.discard(path)
 
-    def check_next_track(self, path: os.PathLike, fp: FusePath, offset: int) -> None:
+    def check_next_track(self, path: FilePath, fp: FusePath, offset: int) -> None:
         assert fp.is_track
         log.info(f'check_next_track for "{path}" [{offset}]')
         with self.rwlock:
-            if self.preloaded_next_tracks.get(path, None) is not None:
-                log.debug(f'next track already preloaded "{path}"')
+            if (path in self.preloaded_next_tracks or path in self.pending_preloads
+                    or path in self.queued_preload_checks
+                    or len(self.queued_preload_checks) >= self.MAX_PRELOAD_CHECKS):
                 return
-        log.info(f'enqueue next track check of "{path}" [{offset}]')
-        self.preload_pool.submit(self._do_check_next_track, path, fp, offset)
+            self.queued_preload_checks.add(path)
 
-    def estimate_track_file_size(self, path: os.PathLike, fp: FusePath) -> int:
-        track_info = self.get(path, None)
-        if track_info is None:
-            # Metadata clients stat a virtual track before opening it.  Raw
-            # PCM size is a poor estimate for a compressed FLAC and can make
-            # range readers request beyond the eventual file end.  Use the
-            # source FLAC's compressed size distributed by duration instead.
-            album_info = albuminfo.get(fp.source)
-            meta = album_info.meta
-            track = album_info.track(fp.num)
-            if track is None or not meta.info.length:
-                return os.stat(fp.source).st_size
-            duration_ratio = (track.end - track.start).seconds() / meta.info.length
-            return max(1, int(os.stat(fp.source).st_size * duration_ratio))
-        else:
-            # use the actual size of the track-file
-            return os.stat(track_info.temp_file_path).st_size
+        def check():
+            try:
+                self._do_check_next_track(path, fp, offset)
+            finally:
+                with self.rwlock:
+                    self.queued_preload_checks.discard(path)
+
+        log.debug(f'enqueue next track check of "{path}" [{offset}]')
+        try:
+            self.preload_pool.submit(check)
+        except Exception:
+            with self.rwlock:
+                self.queued_preload_checks.discard(path)
+            raise
+
+    def estimate_track_file_size(self, path: FilePath, fp: FusePath) -> int:
+        # Retain the method name for compatibility, but never estimate st_size:
+        # a size smaller than the real FLAC makes the kernel truncate reads.
+        # Hold a temporary reference while statting so TTL cleanup cannot race.
+        track_file = self.prepare_track(path, fp)
+        try:
+            return os.stat(track_file).st_size
+        finally:
+            self.release_track(path, fp)

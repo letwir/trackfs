@@ -17,15 +17,14 @@
 # https://web.archive.org/web/20070614044112/http://www.goldenhawk.com/download/cdrwin.pdf
 #
 
-import math
+# Keep typing aliases compatible with the supported Python 3.8 runtime.
+# ruff: noqa: UP006, UP007, UP035, UP045
+import logging
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import Any, Dict, List, Optional, Union
 
 from lark import Lark, Transformer
-
-import logging
-
-from typing import List, Any, Dict
 
 log = logging.getLogger(__name__)
 
@@ -110,17 +109,14 @@ _CUE_LARK_PARSER = Lark(_CUE_LARK_GRAMMAR, start='cue_sheet')
 
 class TagTools:
     @staticmethod
-    def object_tags(o: object, names: Dict[str, str] or List[str] = None) -> Dict[str, List[str]]:
+    def object_tags(o: object, names: Optional[Union[Dict[str, str], List[str]]] = None) -> Dict[str, List[Any]]:
         tags = {}
         if names is None:
             names = dir(o)
-        if isinstance(names, List):
-            names = zip(names, names)
-        else:
-            names = names.items()
-        for (attr, tag) in names:
+        pairs = ((name, name) for name in names) if isinstance(names, list) else names.items()
+        for (attr, tag) in pairs:
             value = getattr(o, attr, None)
-            if isinstance(value, List):
+            if isinstance(value, list):
                 # hacky way to get rid of plural s
                 tags[tag[0: -1].upper()] = value
             elif value is not None:
@@ -134,14 +130,14 @@ class CueSheet:
 
     """
     tracks: List['Track'] = field(default_factory=list)
-    albumartists: List[str] = None
-    album: str = None
-    composers: List[str] = None
-    catalog: str = None
-    discid: str = None
-    year: str = None
-    discnumber: str = None
-    totaldiscs: str = None
+    albumartists: Optional[List[str]] = None
+    album: Optional[str] = None
+    composers: Optional[List[str]] = None
+    catalog: Optional[str] = None
+    discid: Optional[str] = None
+    year: Optional[str] = None
+    discnumber: Optional[str] = None
+    totaldiscs: Optional[str] = None
 
     def calc_track_times(self, disc_duration):
         if not self.tracks:
@@ -149,7 +145,7 @@ class CueSheet:
         for i in range(0, len(self.tracks) - 1):
             curr = self.tracks[i]
             curr.end = self.tracks[i + 1].start
-        last = self.tracks[-1];
+        last = self.tracks[-1]
         last.end = Time.create(disc_duration)
         return self
 
@@ -184,15 +180,17 @@ class Track:
 
     num: int
     type: str
-    artists: List[str] = None
-    composers: List[str] = None
-    title: List[str] = None
-    isrc: str = None
-    start: 'Time' = None
-    end: 'Time' = None
+    artists: Optional[List[str]] = None
+    composers: Optional[List[str]] = None
+    title: Optional[str] = None
+    isrc: Optional[str] = None
+    start: Optional['Time'] = None
+    end: Optional['Time'] = None
 
     @cached_property
     def duration(self) -> 'Time':
+        if self.start is None or self.end is None:
+            raise ValueError('track start and end times are required')
         return self.end - self.start
 
     def tags(self):
@@ -250,9 +248,13 @@ class Time:
             assert len(ts) == 6
             return cls(int(ts[0:2]), int(ts[2:4]), int(ts[4:6]))
         elif isinstance(args[0], int):
-            # value is three ints: mm, ss, ff
-            assert len(args) == 3
-            return cls(*args)
+            if len(args) == 3:
+                return cls(*args)
+            if len(args) == 1:
+                # Preserve exact integer durations without converting to float.
+                mm, ss = divmod(args[0], 60)
+                return cls(mm, ss, 0)
+            raise ValueError('expected one duration or three time components')
 
     def seconds(self):
         return (60.0 * self.mm) + self.ss + (self.ff / 75.0)
