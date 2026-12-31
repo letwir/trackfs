@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=66.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trackfs"
+dynamic = ["version"]
+description = "A read-only FUSE filesystem that splits FLAC+CUE files into individual FLAC files per track"
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{name = "Andreas Schmidt", email = "author@example.com"}]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: GNU Lesser General Public License v3 or later (LGPLv3+)",
+    "Operating System :: POSIX",
+]
+dependencies = ["mutagen", "fusepy", "Lark", "chardet", "psutil"]
+
+[project.optional-dependencies]
+dev = ["build", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/letwir/trackfs"
+
+[project.scripts]
+trackfs = "trackfs:main"
+
+[tool.setuptools.packages.find]
+include = ["trackfs*"]
+
+[tool.setuptools.dynamic]
+version = {file = ["VERSION"]}

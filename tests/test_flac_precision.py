@@ -168,7 +168,7 @@ class FlacCLITests(unittest.TestCase):
         meta["ARTIST"] = [" Source artist ", "別の演奏者"]
         meta["ALBUMARTIST"] = [" Performer A ", "Performer B"]
         meta["COMMENT"] = ["  café 日本語\nsecond line\r\n  ", "", " another comment "]
-        meta["CUSTOM"] = ["  tabs\tand whitespace  ", "a=b", "Unicode 🧪"]
+        meta["CUSTOM"] = ["  tabs\tand whitespace  ", "a=b", "Unicode 🧪", " quote'; $(echo unsafe) \"quoted\" "]
         meta["TRACKNUMBER"] = ["99"]
         meta["CUE_TRACK01_TITLE"] = ["stale"]
         if pictures:
@@ -194,7 +194,7 @@ class FlacCLITests(unittest.TestCase):
                         "--sign=signed", path).stdout
 
     def test_real_cli_pcm_segments_tags_and_all_pictures(self):
-        for rate, bits, channels in ((44100, 16, 2), (32000, 24, 2), (48000, 24, 1)):
+        for rate, bits, channels in ((44100, 16, 2), (32000, 24, 2), (48000, 24, 1), (96000, 24, 2)):
             with self.subTest(rate=rate, bits=bits, channels=channels):
                 path, pcm, _, _, _ = self.make_album(rate, bits, channels)
                 source = FLAC(path)

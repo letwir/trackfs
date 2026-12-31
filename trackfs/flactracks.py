@@ -81,7 +81,7 @@ class TrackManager:
         self.preload_lead_time: Optional[float] = None
         self.temp_file_ttl: int = TrackManager.DEFAULT_TEMP_FILE_TTL
         self.cache_max_bytes = self.DEFAULT_CACHE_MAX_BYTES
-        self._cleanup_thread: Optional[Thread] = None
+        self._cleanup_thread = None
 
     def _add(self, key: FilePath, track_file: FilePath, duration: float = 0.0) -> None:
         try:
