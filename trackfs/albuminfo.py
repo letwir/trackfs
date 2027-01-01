@@ -173,7 +173,7 @@ def freshness_signature(path):
     return tuple(result)
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=256)
 def _get(path, signature) -> AlbumInfo:
     return AlbumInfo(path)
 

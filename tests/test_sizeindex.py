@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -36,6 +37,7 @@ class SizeIndexTests(unittest.TestCase):
     def index(self):
         with patch('trackfs.sizeindex.run') as run:
             index = sizeindex.SizeIndex(self.database, 'helper')
+        self.addCleanup(index.close)
         run.assert_called_once()
         self.assertEqual(run.call_args[0][0], ['helper', 'index-init', str(self.database)])
         return index
@@ -48,7 +50,7 @@ class SizeIndexTests(unittest.TestCase):
                 connection.execute('INSERT INTO track_sizes VALUES (?, ?, ?)',
                                    (self.key, self.generation, size))
 
-    def test_wal_hit_is_readonly_exact_and_connection_is_closed(self):
+    def test_wal_hit_reuses_readonly_connection_and_close_releases_it(self):
         self.create_database()
         index = self.index()
         real_connect = sqlite3.connect
@@ -67,9 +69,93 @@ class SizeIndexTests(unittest.TestCase):
             self.assertEqual(index.get(self.key, self.generation), 123)
             self.assertIsNone(index.get(self.key, 'c' * 64))
             run.assert_not_called()
+        self.assertEqual(len(connections), 1)
+        index.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connections[0].execute('SELECT 1')
+
+    def test_two_threads_use_separate_readonly_connections_and_close_releases_both(self):
+        self.create_database()
+        index = self.index()
+        real_connect = sqlite3.connect
+        lock = threading.Lock()
+        connections = []
+        thread_connections = {}
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            with lock:
+                connections.append(connection)
+                thread_connections[threading.get_ident()] = (connection, args[0], kwargs)
+            return connection
+
+        def worker():
+            try:
+                self.assertEqual(index.get(self.key, self.generation), 123)
+                barrier.wait(timeout=5)
+                self.assertIsNone(index.get(self.key, 'c' * 64))
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        with patch('trackfs.sizeindex.sqlite3.connect', side_effect=connect), \
+                patch('trackfs.sizeindex.run') as run:
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            run.assert_not_called()
+
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(connections), 2)
+        self.assertEqual(len(thread_connections), 2)
+        self.assertIsNot(connections[0], connections[1])
+        for connection, uri, kwargs in thread_connections.values():
+            self.assertIn('mode=ro', uri)
+            self.assertTrue(kwargs['uri'])
+            self.assertLessEqual(kwargs['timeout'], 0.25)
+
+        index.close()
         for connection in connections:
             with self.assertRaises(sqlite3.ProgrammingError):
                 connection.execute('SELECT 1')
+
+    def test_read_error_closes_and_discards_connection_and_recovers_after_repair(self):
+        self.create_database(size=-1)
+        index = self.index()
+        real_connect = sqlite3.connect
+        connections = []
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            connections.append(connection)
+            return connection
+
+        with patch('trackfs.sizeindex.sqlite3.connect', side_effect=connect):
+            with self.assertLogs('trackfs.sizeindex', level='ERROR'):
+                self.assertIsNone(index.get(self.key, self.generation))
+        self.assertEqual(len(connections), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connections[0].execute('SELECT 1')
+
+        for suffix in ('', '-wal', '-shm'):
+            candidate = Path(str(self.database) + suffix)
+            if candidate.exists():
+                candidate.unlink()
+        self.create_database(size=456)
+        with patch('trackfs.sizeindex.sqlite3.connect', side_effect=connect):
+            self.assertEqual(index.get(self.key, self.generation), 456)
+
+        self.assertEqual(len(connections), 2)
+        self.assertIsNot(connections[0], connections[1])
+        index.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connections[1].execute('SELECT 1')
 
     def test_invalid_size_and_corrupt_database_log_and_miss(self):
         self.create_database(size=-1)
@@ -90,6 +176,7 @@ class SizeIndexTests(unittest.TestCase):
         with patch('trackfs.sizeindex.run', side_effect=OSError('helper failed')), \
                 self.assertLogs('trackfs.sizeindex', level='ERROR'):
             index = sizeindex.SizeIndex(self.database, 'helper')
+        self.addCleanup(index.close)
         with patch('trackfs.sizeindex.run') as run, patch('trackfs.sizeindex.sqlite3.connect') as connect:
             self.assertIsNone(index.get(self.key, self.generation))
             index.put(self.key, self.generation, 123)
@@ -181,6 +268,7 @@ class FreshnessTests(unittest.TestCase):
         self.assertIsNone(manager._generation(self.fp))
 
     def test_lru_refreshes_source_cue_art_changes_and_absence(self):
+        self.assertEqual(albuminfo.get.cache_info().maxsize, 256)
         initial = albuminfo.get(str(self.source))
         self.assertIs(initial, albuminfo.get(str(self.source)))
         for path in (self.source, self.root / 'album.cue', self.root / 'album.flac.CUE',
@@ -444,6 +532,8 @@ class SizeIndexHelperIntegrationTests(unittest.TestCase):
 
     def _cleanup_manager(self, manager):
         manager.preload_pool.shutdown(wait=True)
+        if getattr(manager, 'size_index', None) is not None:
+            manager.size_index.close()
         for info in list(manager.registry.values()):
             if info is not None:
                 TrackManager._remove_temp_file(info.temp_file_path)
@@ -452,6 +542,7 @@ class SizeIndexHelperIntegrationTests(unittest.TestCase):
         self.assertEqual(sizeindex.validate_index_path(str(self.db_path)),
                          os.path.realpath(str(self.db_path)))
         index = sizeindex.SizeIndex(self.db_path, self.helper)
+        self.addCleanup(index.close)
         self.assertTrue(index.enabled)
         self.assertTrue(self.db_path.is_file())
         if os.name == 'posix':
