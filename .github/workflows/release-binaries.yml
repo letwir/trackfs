@@ -1,0 +1,214 @@
+name: Build and publish release binaries
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.8-rust.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-static-and-wheel:
+    name: Build static musl binary and wheel (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install system build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools flac fuse3 libfuse2t64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python packaging tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "wheel>=0.40,<0.46"
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Build static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Verify static binary
+        run: |
+          BIN="target/${{ matrix.target }}/release/trackfs-plan"
+          "$BIN" --version
+          file "$BIN"
+          if ! file "$BIN" | grep -Eqi 'static(ally|[- ]pie) linked'; then
+            echo "ERROR: expected statically linked binary" >&2
+            exit 1
+          fi
+          if ldd "$BIN" 2>&1 | grep -Eq '=>|libc\.so'; then
+            echo "ERROR: binary appears dynamically linked" >&2
+            ldd "$BIN" || true
+            exit 1
+          fi
+
+      - name: Package standalone binary and universal Python 3 wheel
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/trackfs-plan" "dist/trackfs-plan-linux-${{ matrix.arch }}-musl"
+          chmod +x "dist/trackfs-plan-linux-${{ matrix.arch }}-musl"
+          python -m pip wheel --no-deps --wheel-dir dist .
+          wheel tags --remove --python-tag=py3 --abi-tag=none dist/*.whl
+          ls -la dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-32bit-musl:
+    name: Build 32-bit static musl binary (${{ matrix.short }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: armv7-unknown-linux-musleabihf
+            short: armv7
+          - target: i686-unknown-linux-musl
+            short: i686
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build static 32-bit musl binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo zigbuild --release --locked --target "${{ matrix.target }}"
+          BIN="target/${{ matrix.target }}/release/trackfs-plan"
+          file "$BIN"
+          mkdir -p dist
+          cp "$BIN" "dist/trackfs-plan-linux-${{ matrix.short }}-musl"
+          chmod +x "dist/trackfs-plan-linux-${{ matrix.short }}-musl"
+          ls -la dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.short }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-static-and-wheel
+      - build-32bit-musl
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum trackfs-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "ERROR: release tag is empty" >&2
+            exit 1
+          fi
+
+          PRERELEASE=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PRERELEASE" = "true" ]; then
+            PRERELEASE=true
+          elif [[ "$TAG" == *-* ]]; then
+            PRERELEASE=true
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            CREATE_ARGS=(
+              release create "$TAG" release-assets/*
+              --repo "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "trackfs $TAG"
+              --generate-notes
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
