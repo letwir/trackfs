@@ -160,6 +160,7 @@ pub struct Track {
     pub composers: Option<Vec<String>>,
     pub title: Option<String>,
     pub isrc: Option<String>,
+    pub replaygain_tags: BTreeMap<String, String>,
     pub start: Option<Time>,
     pub end: Option<Time>,
 }
@@ -173,6 +174,7 @@ impl Track {
             composers: None,
             title: None,
             isrc: None,
+            replaygain_tags: BTreeMap::new(),
             start: None,
             end: None,
         }
@@ -201,6 +203,9 @@ impl Track {
         tags.insert("TRACKNUMBER".to_string(), vec![self.num.to_string()]);
         if let Some(isrc) = &self.isrc {
             tags.insert("ISRC".to_string(), vec![isrc.clone()]);
+        }
+        for (key, value) in &self.replaygain_tags {
+            tags.insert(key.clone(), vec![value.clone()]);
         }
         tags
     }
@@ -300,12 +305,24 @@ impl CueSheet {
                     sheet.catalog = Some(val.to_string());
                 }
                 "REM" => {
-                    if current_track.is_none() {
-                        let rest_trimmed = rest.trim_start_matches([' ', '\t']);
-                        if let Some((rem_key, rem_val)) =
-                            rest_trimmed.split_once(|c: char| c.is_ascii_whitespace())
-                        {
-                            let rem_val = rem_val.trim();
+                    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+                    if let Some((rem_key, rem_val)) =
+                        rest_trimmed.split_once(|c: char| c.is_ascii_whitespace())
+                    {
+                        let rem_val = rem_val.trim();
+                        if let Some(track) = current_track.as_mut() {
+                            let key_upper = rem_key.to_ascii_uppercase();
+                            if key_upper.starts_with("REPLAYGAIN_TRACK_") {
+                                let unquoted = rem_val
+                                    .strip_prefix('"')
+                                    .and_then(|s| s.strip_suffix('"'))
+                                    .unwrap_or(rem_val)
+                                    .trim();
+                                if !unquoted.is_empty() {
+                                    track.replaygain_tags.insert(key_upper, unquoted.to_string());
+                                }
+                            }
+                        } else {
                             match rem_key.to_ascii_lowercase().as_str() {
                                 "discid" => sheet.discid = Some(rem_val.to_string()),
                                 "date" => sheet.year = Some(rem_val.to_string()),
@@ -671,6 +688,11 @@ fn has_sjis_japanese_bytes(bytes: &[u8]) -> bool {
                     continue;
                 }
             }
+        } else if (0xA1..=0xDF).contains(&b)
+            && i + 1 < bytes.len()
+            && (0xA1..=0xDF).contains(&bytes[i + 1])
+        {
+            return true;
         }
         i += 1;
     }
@@ -682,7 +704,7 @@ fn has_sjis_japanese_bytes(bytes: &[u8]) -> bool {
 /// 2. Strict UTF-8 (stripping leading U+FEFF if present)
 /// 3. ISO-2022-JP when `ESC $ B` (`0x1B 0x24 0x42`) or `ESC $ @` (`0x1B 0x24 0x40`) is present
 /// 4. Shift-JIS (when valid without replacement errors and containing Japanese kana/kanji
-///    byte ranges), else EUC-JP (when valid without replacement errors)
+///    or half-width katakana byte ranges), else EUC-JP (when valid without replacement errors)
 /// 5. Windows-1252 single-byte fallback.
 pub fn decode_cue_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -800,7 +822,7 @@ pub fn merge_track_tags(
 
     for (raw_key, value) in album_comments {
         let key = raw_key.to_ascii_uppercase();
-        if is_ignored_tag(&key, ignore_tags) {
+        if is_ignored_tag(&key, ignore_tags) || key.starts_with("REPLAYGAIN_TRACK_") {
             continue;
         }
         tags.entry(key).or_default().push(value.clone());
@@ -1484,5 +1506,86 @@ FILE "Zaz - Paris.flac" WAVE
         assert!(non_mono.sample_boundaries(44100, 88200).is_err());
         let missing_idx = CueSheet::parse("TRACK 01 AUDIO\nTITLE \"No Index\"\n").unwrap();
         assert!(missing_idx.sample_boundaries(44100, 44100).is_err());
+    }
+
+    #[test]
+    fn decodes_half_width_katakana_shift_jis_and_preserves_french_windows_1252() {
+        let half_width_cue = concat!(
+            "TITLE \"ｶﾀｶﾅ\"\n",
+            "FILE \"album.flac\" WAVE\n",
+            "  TRACK 01 AUDIO\n",
+            "    TITLE \"ﾃｽﾄﾄﾗｯｸ\"\n",
+            "    INDEX 01 00:00:00\n",
+        );
+        let (sjis_bytes, _, sjis_unmappable) = encoding_rs::SHIFT_JIS.encode(half_width_cue);
+        assert!(!sjis_unmappable);
+        let decoded_sjis = decode_cue_bytes(&sjis_bytes);
+        assert_eq!(decoded_sjis, half_width_cue);
+        let parsed_sjis = CueSheet::parse(&decoded_sjis).unwrap();
+        assert_eq!(parsed_sjis.album.as_deref(), Some("ｶﾀｶﾅ"));
+        assert_eq!(parsed_sjis.tracks[0].title.as_deref(), Some("ﾃｽﾄﾄﾗｯｸ"));
+
+        let french_cp1252 = b"TITLE \"caf\xe9\"\nFILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Th\xe9 \xe0 la menthe\"\n    INDEX 01 00:00:00\n";
+        let decoded_cp1252 = decode_cue_bytes(french_cp1252);
+        assert_eq!(
+            decoded_cp1252,
+            "TITLE \"café\"\nFILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Thé à la menthe\"\n    INDEX 01 00:00:00\n"
+        );
+        let parsed_cp1252 = CueSheet::parse(&decoded_cp1252).unwrap();
+        assert_eq!(parsed_cp1252.album.as_deref(), Some("café"));
+        assert_eq!(
+            parsed_cp1252.tracks[0].title.as_deref(),
+            Some("Thé à la menthe")
+        );
+    }
+
+    #[test]
+    fn merge_track_tags_excludes_album_replaygain_track_tags_unless_on_track() {
+        let cue_text = concat!(
+            "TITLE \"Album\"\n",
+            "FILE \"album.flac\" WAVE\n",
+            "  TRACK 01 AUDIO\n",
+            "    TITLE \"Track One\"\n",
+            "    INDEX 01 00:00:00\n",
+            "  TRACK 02 AUDIO\n",
+            "    TITLE \"Track Two\"\n",
+            "    REM REPLAYGAIN_TRACK_GAIN -4.20 dB\n",
+            "    REM REPLAYGAIN_TRACK_PEAK 0.912345\n",
+            "    INDEX 01 03:00:00\n",
+        );
+        let cue = CueSheet::parse(cue_text).unwrap();
+        let ignore = compile_ignore_tags_regex(DEFAULT_IGNORE_TAGS).unwrap();
+        let comments = vec![
+            ("REPLAYGAIN_ALBUM_GAIN".into(), "-7.50 dB".into()),
+            ("REPLAYGAIN_ALBUM_PEAK".into(), "0.988888".into()),
+            ("REPLAYGAIN_TRACK_GAIN".into(), "-7.50 dB".into()),
+            ("REPLAYGAIN_TRACK_PEAK".into(), "0.988888".into()),
+        ];
+
+        let t1 = merge_track_tags(&comments, Some(&cue), 1, &ignore).unwrap();
+        assert_eq!(
+            t1.get("REPLAYGAIN_ALBUM_GAIN").unwrap(),
+            &vec!["-7.50 dB".to_string()]
+        );
+        assert_eq!(
+            t1.get("REPLAYGAIN_ALBUM_PEAK").unwrap(),
+            &vec!["0.988888".to_string()]
+        );
+        assert!(!t1.contains_key("REPLAYGAIN_TRACK_GAIN"));
+        assert!(!t1.contains_key("REPLAYGAIN_TRACK_PEAK"));
+
+        let t2 = merge_track_tags(&comments, Some(&cue), 2, &ignore).unwrap();
+        assert_eq!(
+            t2.get("REPLAYGAIN_ALBUM_GAIN").unwrap(),
+            &vec!["-7.50 dB".to_string()]
+        );
+        assert_eq!(
+            t2.get("REPLAYGAIN_TRACK_GAIN").unwrap(),
+            &vec!["-4.20 dB".to_string()]
+        );
+        assert_eq!(
+            t2.get("REPLAYGAIN_TRACK_PEAK").unwrap(),
+            &vec!["0.912345".to_string()]
+        );
     }
 }

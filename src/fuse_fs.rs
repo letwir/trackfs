@@ -11,16 +11,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
@@ -38,11 +38,14 @@ use crate::virtual_flac::{
 use crate::MountConfig;
 
 const TRACK_CACHE_CAPACITY: usize = 256;
+const MAX_TRACK_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHED_TEMP_FILES: usize = 64;
 const ALBUM_CACHE_CAPACITY: usize = 256;
 const INVAL_QUEUE_CAPACITY: usize = 256;
 const REGULAR_TTL: Duration = Duration::from_secs(1);
 const INDEX_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const FALLBACK_ENCODE_TIMEOUT: Duration = Duration::from_secs(120);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -302,17 +305,31 @@ pub fn mount(config: MountConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Compact bounded LRU cache keyed by `K`.
+/// Compact bounded LRU cache keyed by `K`, with optional strict byte budget.
 struct LruCache<K, V> {
     capacity: usize,
+    max_bytes: Option<usize>,
+    current_bytes: usize,
     tick: u64,
-    entries: HashMap<K, (u64, V)>,
+    entries: HashMap<K, (u64, usize, V)>,
 }
 
 impl<K: Eq + std::hash::Hash, V> LruCache<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes: None,
+            current_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            max_bytes: Some(max_bytes),
+            current_bytes: 0,
             tick: 0,
             entries: HashMap::new(),
         }
@@ -325,7 +342,7 @@ impl<K: Eq + std::hash::Hash, V> LruCache<K, V> {
 
     fn get(&mut self, key: &K) -> Option<&V> {
         let tick = self.next_tick();
-        if let Some((last_used, value)) = self.entries.get_mut(key) {
+        if let Some((last_used, _, value)) = self.entries.get_mut(key) {
             *last_used = tick;
             Some(value)
         } else {
@@ -334,29 +351,93 @@ impl<K: Eq + std::hash::Hash, V> LruCache<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V) {
+        self.insert_weighted(key, value, 0);
+    }
+
+    fn insert_weighted(&mut self, key: K, value: V, weight_bytes: usize) {
         let tick = self.next_tick();
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
-            if let Some(oldest_tick) = self.entries.values().map(|(used, _)| *used).min() {
-                let mut removed = false;
-                self.entries.retain(|_, (used, _)| {
-                    if !removed && *used == oldest_tick {
-                        removed = true;
-                        false
-                    } else {
-                        true
-                    }
-                });
+        if let Some((_, old_weight, _)) = self.entries.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_weight);
+        }
+        if let Some(limit) = self.max_bytes {
+            if weight_bytes > limit {
+                return;
             }
         }
-        self.entries.insert(key, (tick, value));
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity
+                || self
+                    .max_bytes
+                    .is_some_and(|limit| self.current_bytes.saturating_add(weight_bytes) > limit))
+        {
+            if !self.evict_oldest_matching(|_| true) {
+                break;
+            }
+        }
+        self.current_bytes = self.current_bytes.saturating_add(weight_bytes);
+        self.entries.insert(key, (tick, weight_bytes, value));
+    }
+
+    fn count_matching(&self, predicate: impl Fn(&V) -> bool) -> usize {
+        self.entries
+            .values()
+            .filter(|(_, _, v)| predicate(v))
+            .count()
+    }
+
+    fn evict_oldest_matching(&mut self, mut predicate: impl FnMut(&V) -> bool) -> bool {
+        let oldest_tick = self
+            .entries
+            .values()
+            .filter(|(_, _, v)| predicate(v))
+            .map(|(used, _, _)| *used)
+            .min();
+        let Some(target_tick) = oldest_tick else {
+            return false;
+        };
+        let mut removed_weight = None;
+        self.entries.retain(|_, (used, weight, v)| {
+            if removed_weight.is_none() && *used == target_tick && predicate(v) {
+                removed_weight = Some(*weight);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(weight) = removed_weight {
+            self.current_bytes = self.current_bytes.saturating_sub(weight);
+            true
+        } else {
+            false
+        }
     }
 
     fn retain(&mut self, mut predicate: impl FnMut(&K, &mut V) -> bool) {
-        self.entries.retain(|k, (_, v)| predicate(k, v));
+        let mut total_bytes = 0usize;
+        self.entries.retain(|k, (_, weight, v)| {
+            if predicate(k, v) {
+                total_bytes = total_bytes.saturating_add(*weight);
+                true
+            } else {
+                false
+            }
+        });
+        self.current_bytes = total_bytes;
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.current_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn current_bytes(&self) -> usize {
+        self.current_bytes
     }
 }
 
@@ -395,11 +476,50 @@ impl Drop for ScratchFileGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SourceIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+}
+
+impl SourceIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ns: metadata_mtime_ns(meta),
+        }
+    }
+
+    fn from_file_stat(stat: &cue::FileStatSignature) -> Self {
+        Self {
+            dev: stat.dev,
+            ino: stat.ino,
+            size: stat.size,
+            mtime_ns: stat.mtime_ns,
+        }
+    }
+
+    fn matches_in_place(&self, meta: &fs::Metadata) -> bool {
+        self.size == meta.size() && self.mtime_ns == metadata_mtime_ns(meta)
+    }
+}
+
+fn virtual_plan_memory_bytes(plan: &VirtualFlacPlan) -> usize {
+    plan.prefix_len()
+        .saturating_add(plan.tail.len())
+        .saturating_add(plan.interior.len().saturating_mul(64))
+}
+
 #[derive(Clone)]
 enum TrackBacking {
     VirtualPlan {
         plan: Arc<VirtualFlacPlan>,
         source_path: PathBuf,
+        source_id: SourceIdentity,
     },
     TempFile(Arc<TempTrackFile>),
 }
@@ -409,6 +529,14 @@ impl TrackBacking {
         match self {
             Self::VirtualPlan { plan, .. } => plan.len(),
             Self::TempFile(temp) => temp.size,
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::VirtualPlan { plan, .. } => virtual_plan_memory_bytes(plan),
+            Self::TempFile(temp) => std::mem::size_of::<TempTrackFile>()
+                .saturating_add(temp.path.as_os_str().len()),
         }
     }
 
@@ -464,6 +592,7 @@ enum OpenHandle {
     VirtualPlan {
         plan: Arc<VirtualFlacPlan>,
         source_file: File,
+        source_id: SourceIdentity,
     },
     FallbackFile {
         file: File,
@@ -633,7 +762,7 @@ impl TrackFs {
             key_to_ino,
             last_digest_by_ino: HashMap::new(),
             album_cache: LruCache::new(ALBUM_CACHE_CAPACITY),
-            track_cache: LruCache::new(TRACK_CACHE_CAPACITY),
+            track_cache: LruCache::with_byte_budget(TRACK_CACHE_CAPACITY, MAX_TRACK_CACHE_BYTES),
             next_fh: 1,
             open_files: HashMap::new(),
         }
@@ -732,47 +861,29 @@ impl TrackFs {
         &mut self,
         source_abs: &Path,
         freshness_digest: &str,
-    ) -> Option<Arc<ParsedAlbum>> {
+    ) -> io::Result<Option<Arc<ParsedAlbum>>> {
         let cache_key = (source_abs.to_path_buf(), freshness_digest.to_string());
         if let Some(cached) = self.album_cache.get(&cache_key) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let parsed = parse_album_file(source_abs, self.debug).map(Arc::new);
+        // Only cache Ok(Some(_)) or genuine Ok(None); never negative-cache transient I/O errors.
+        let parsed = parse_album_file(source_abs, self.debug)?.map(Arc::new);
         self.album_cache.insert(cache_key, parsed.clone());
-        parsed
+        Ok(parsed)
     }
 
     fn load_album(&mut self, source_abs: &Path) -> io::Result<(String, Option<Arc<ParsedAlbum>>)> {
         let digest = cue::freshness_signature(source_abs)?.digest_hex();
-        let album = self.load_album_with_digest(source_abs, &digest);
+        let album = self.load_album_with_digest(source_abs, &digest)?;
         Ok((digest, album))
     }
 
     fn evict_temp_budget_if_needed(&mut self) {
-        let temp_count = self
-            .track_cache
-            .entries
-            .values()
-            .filter(|(_, backing)| backing.is_temp())
-            .count();
-        if temp_count < MAX_CACHED_TEMP_FILES {
-            return;
-        }
-        let mut oldest_tick = u64::MAX;
-        for (used, backing) in self.track_cache.entries.values() {
-            if backing.is_temp() && *used < oldest_tick {
-                oldest_tick = *used;
+        while self.track_cache.count_matching(|b| b.is_temp()) >= MAX_CACHED_TEMP_FILES {
+            if !self.track_cache.evict_oldest_matching(|b| b.is_temp()) {
+                break;
             }
         }
-        let mut removed = false;
-        self.track_cache.entries.retain(|_, (used, backing)| {
-            if !removed && backing.is_temp() && *used == oldest_tick {
-                removed = true;
-                false
-            } else {
-                true
-            }
-        });
     }
 
     fn resolve_track_size(
@@ -781,18 +892,18 @@ impl TrackFs {
         source_rel: &Path,
         track_num: u32,
         vname: &OsStr,
-    ) -> Result<u64, libc::c_int> {
+    ) -> Result<(u64, cue::FreshnessSignature), libc::c_int> {
         let source_abs = self.source_path_for_rel(source_rel);
-        let freshness_digest = cue::freshness_signature(&source_abs)
-            .map_err(|e| errno_from_io(&e))?
-            .digest_hex();
+        let freshness_sig =
+            cue::freshness_signature(&source_abs).map_err(|e| errno_from_io(&e))?;
+        let freshness_digest = freshness_sig.digest_hex();
         let vpath_key = self.vpath_cache_key(source_rel, vname);
 
         self.check_and_invalidate_inode(ino, &vpath_key, &freshness_digest);
 
         let cache_key = (vpath_key.clone(), freshness_digest.clone());
         if let Some(backing) = self.track_cache.get(&cache_key) {
-            return Ok(backing.len());
+            return Ok((backing.len(), freshness_sig));
         }
 
         // Try persisted exact-size index before building a plan or encoding fallback audio.
@@ -807,7 +918,7 @@ impl TrackFs {
                 // Verify source/sidecars did not mutate while consulting SQLite.
                 if let Ok(recheck) = cue::freshness_signature(&source_abs) {
                     if recheck.digest_hex() == freshness_digest {
-                        return Ok(size);
+                        return Ok((size, recheck));
                     }
                 }
                 return Err(libc::EAGAIN);
@@ -820,9 +931,10 @@ impl TrackFs {
             track_num,
             vname,
             &vpath_key,
+            &freshness_sig,
             &freshness_digest,
         )?;
-        Ok(backing.len())
+        Ok((backing.len(), freshness_sig))
     }
 
     fn get_or_build_track(
@@ -833,9 +945,9 @@ impl TrackFs {
         vname: &OsStr,
     ) -> Result<TrackBacking, libc::c_int> {
         let source_abs = self.source_path_for_rel(source_rel);
-        let freshness_digest = cue::freshness_signature(&source_abs)
-            .map_err(|e| errno_from_io(&e))?
-            .digest_hex();
+        let freshness_sig =
+            cue::freshness_signature(&source_abs).map_err(|e| errno_from_io(&e))?;
+        let freshness_digest = freshness_sig.digest_hex();
         let vpath_key = self.vpath_cache_key(source_rel, vname);
 
         self.check_and_invalidate_inode(ino, &vpath_key, &freshness_digest);
@@ -851,10 +963,12 @@ impl TrackFs {
             track_num,
             vname,
             &vpath_key,
+            &freshness_sig,
             &freshness_digest,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn materialize_track(
         &mut self,
         source_rel: &Path,
@@ -862,12 +976,24 @@ impl TrackFs {
         track_num: u32,
         vname: &OsStr,
         vpath_key: &str,
+        freshness_sig: &cue::FreshnessSignature,
         freshness_digest: &str,
     ) -> Result<TrackBacking, libc::c_int> {
-        let album = self
-            .load_album_with_digest(source_abs, freshness_digest)
-            .ok_or(libc::ENOENT)?;
+        let album = match self.load_album_with_digest(source_abs, freshness_digest) {
+            Ok(Some(album)) => album,
+            Ok(None) => return Err(libc::ENOENT),
+            Err(err) => {
+                if self.verbose || self.debug {
+                    eprintln!(
+                        "trackfs-plan: I/O error loading album '{}': {err}",
+                        source_abs.display()
+                    );
+                }
+                return Err(libc::EIO);
+            }
+        };
         let (start_sample, end_sample) = album.track_slice(track_num).ok_or(libc::ENOENT)?;
+        let source_id = source_identity_from_sig(freshness_sig, source_abs)?;
 
         let album_comments: &[(String, String)] = match &album.audio {
             AlbumAudioMeta::Flac(meta) => &meta.comments,
@@ -931,6 +1057,7 @@ impl TrackFs {
                     Ok(Some(plan)) => TrackBacking::VirtualPlan {
                         plan: Arc::new(plan),
                         source_path: source_abs.to_path_buf(),
+                        source_id,
                     },
                     Ok(None) => {
                         if self.debug {
@@ -1002,12 +1129,14 @@ impl TrackFs {
         }
 
         let size = backing.len();
+        let weight_bytes = backing.memory_bytes();
         if backing.is_temp() {
             self.evict_temp_budget_if_needed();
         }
-        self.track_cache.insert(
+        self.track_cache.insert_weighted(
             (vpath_key.to_string(), freshness_digest.to_string()),
             backing.clone(),
+            weight_bytes,
         );
 
         if self.index_store.is_some() {
@@ -1021,6 +1150,47 @@ impl TrackFs {
         Ok(backing)
     }
 
+    fn open_virtual_track(
+        &mut self,
+        ino: u64,
+        source_rel: &Path,
+        track_num: u32,
+        vname: &OsStr,
+    ) -> Result<OpenHandle, libc::c_int> {
+        let vpath_key = self.vpath_cache_key(source_rel, vname);
+        for attempt in 0..2 {
+            match self.get_or_build_track(ino, source_rel, track_num, vname)? {
+                TrackBacking::VirtualPlan {
+                    plan,
+                    source_path,
+                    source_id,
+                } => {
+                    let source_file = File::open(&source_path).map_err(|e| errno_from_io(&e))?;
+                    let fstat = source_file.metadata().map_err(|e| errno_from_io(&e))?;
+                    if SourceIdentity::from_metadata(&fstat) == source_id {
+                        return Ok(OpenHandle::VirtualPlan {
+                            plan,
+                            source_file,
+                            source_id,
+                        });
+                    }
+                    // Source mutated between plan construction/cache lookup and open();
+                    // evict stale cache entries and allow one rebuild before failing with EAGAIN.
+                    self.track_cache.retain(|(vp, _), _| vp != &vpath_key);
+                    self.album_cache.retain(|(p, _), _| p != &source_path);
+                    if attempt == 1 {
+                        return Err(libc::EAGAIN);
+                    }
+                }
+                TrackBacking::TempFile(temp) => {
+                    let file = File::open(&temp.path).map_err(|e| errno_from_io(&e))?;
+                    return Ok(OpenHandle::FallbackFile { file, _temp: temp });
+                }
+            }
+        }
+        Err(libc::EAGAIN)
+    }
+
     fn attr_for_virtual_track(
         &mut self,
         ino: u64,
@@ -1030,11 +1200,15 @@ impl TrackFs {
     ) -> Result<FileAttr, libc::c_int> {
         let source_abs = self.source_path_for_rel(source_rel);
         let meta = fs::symlink_metadata(&source_abs).map_err(|e| errno_from_io(&e))?;
-        let size = self.resolve_track_size(ino, source_rel, track_num, vname)?;
+        let (size, freshness_sig) = self.resolve_track_size(ino, source_rel, track_num, vname)?;
+        let (mtime, ctime) = virtual_track_timestamps(&source_abs, &meta, &freshness_sig);
         let mut attr = file_attr_from_metadata(ino, &meta);
         attr.kind = FileType::RegularFile;
         attr.size = size;
         attr.blocks = (size.saturating_add(511)) / 512;
+        attr.mtime = mtime;
+        attr.ctime = ctime;
+        attr.crtime = mtime;
         if attr.nlink == 0 {
             attr.nlink = 1;
         }
@@ -1092,43 +1266,65 @@ impl Filesystem for TrackFs {
                         parent_rel.join(&source_name)
                     };
                     let source_abs = self.source_path_for_rel(&source_rel);
-                    if let Ok(meta) = fs::symlink_metadata(&source_abs) {
-                        if meta.file_type().is_file()
-                            && self.naming.is_album_extension(&vp.extension)
-                        {
-                            if let Ok((_digest, Some(album))) = self.load_album(&source_abs) {
-                                if let Some(track) = album.cue.track(track_num) {
-                                    let expected_vname = self.naming.track_filename(
-                                        &vp.source_root,
-                                        &vp.extension,
-                                        track_num,
-                                        track.title.as_deref(),
-                                    );
-                                    if name_str == expected_vname {
-                                        let vname = OsString::from(expected_vname);
-                                        let ino = self.get_or_alloc_ino(NodeKey::VirtualTrack {
-                                            source_rel: source_rel.clone(),
-                                            track_num,
-                                            vname: vname.clone(),
-                                        });
-                                        match self.attr_for_virtual_track(
-                                            ino,
-                                            &source_rel,
-                                            track_num,
-                                            &vname,
-                                        ) {
-                                            Ok(attr) => {
-                                                reply.entry(&Duration::ZERO, &attr, 0);
-                                                return;
-                                            }
-                                            Err(errno) => {
-                                                reply.error(errno);
-                                                return;
+                    match fs::symlink_metadata(&source_abs) {
+                        Ok(meta) => {
+                            if meta.file_type().is_file()
+                                && self.naming.is_album_extension(&vp.extension)
+                            {
+                                match self.load_album(&source_abs) {
+                                    Ok((_digest, Some(album))) => {
+                                        if let Some(track) = album.cue.track(track_num) {
+                                            let expected_vname = self.naming.track_filename(
+                                                &vp.source_root,
+                                                &vp.extension,
+                                                track_num,
+                                                track.title.as_deref(),
+                                            );
+                                            if name_str == expected_vname {
+                                                let vname = OsString::from(expected_vname);
+                                                let ino = self.get_or_alloc_ino(
+                                                    NodeKey::VirtualTrack {
+                                                        source_rel: source_rel.clone(),
+                                                        track_num,
+                                                        vname: vname.clone(),
+                                                    },
+                                                );
+                                                match self.attr_for_virtual_track(
+                                                    ino,
+                                                    &source_rel,
+                                                    track_num,
+                                                    &vname,
+                                                ) {
+                                                    Ok(attr) => {
+                                                        reply.entry(&Duration::ZERO, &attr, 0);
+                                                        return;
+                                                    }
+                                                    Err(errno) => {
+                                                        reply.error(errno);
+                                                        return;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    Ok((_digest, None)) => {}
+                                    Err(err) => {
+                                        if self.verbose || self.debug {
+                                            eprintln!(
+                                                "trackfs-plan: I/O error loading album '{}' during lookup: {err}",
+                                                source_abs.display()
+                                            );
+                                        }
+                                        reply.error(libc::EIO);
+                                        return;
+                                    }
                                 }
                             }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            reply.error(errno_from_io(&err));
+                            return;
                         }
                     }
                 }
@@ -1155,9 +1351,22 @@ impl Filesystem for TrackFs {
             if let Some(name_str) = name.to_str() {
                 let (_stem, ext) = naming::split_ext(name_str);
                 if self.naming.is_album_extension(ext) {
-                    if let Ok((_digest, Some(_album))) = self.load_album(&child_abs) {
-                        reply.error(libc::ENOENT);
-                        return;
+                    match self.load_album(&child_abs) {
+                        Ok((_digest, Some(_album))) => {
+                            reply.error(libc::ENOENT);
+                            return;
+                        }
+                        Ok((_digest, None)) => {}
+                        Err(err) => {
+                            if self.verbose || self.debug {
+                                eprintln!(
+                                    "trackfs-plan: I/O error loading album '{}' during lookup: {err}",
+                                    child_abs.display()
+                                );
+                            }
+                            reply.error(libc::EIO);
+                            return;
+                        }
                     }
                 }
             }
@@ -1319,30 +1528,47 @@ impl Filesystem for TrackFs {
                 if let Some(name_str) = file_name.to_str() {
                     let (stem, ext) = naming::split_ext(name_str);
                     if self.naming.is_album_extension(ext) {
-                        if let Ok((digest, Some(album))) = self.load_album(&child_abs) {
-                            if self.keep_album {
-                                let album_ino =
-                                    self.get_or_alloc_ino(NodeKey::Source(child_rel.clone()));
-                                entries.push((album_ino, FileType::RegularFile, file_name.clone()));
+                        match self.load_album(&child_abs) {
+                            Ok((digest, Some(album))) => {
+                                if self.keep_album {
+                                    let album_ino =
+                                        self.get_or_alloc_ino(NodeKey::Source(child_rel.clone()));
+                                    entries.push((
+                                        album_ino,
+                                        FileType::RegularFile,
+                                        file_name.clone(),
+                                    ));
+                                }
+                                for track in &album.cue.tracks {
+                                    let vname_str = self.naming.track_filename(
+                                        stem,
+                                        ext,
+                                        track.num,
+                                        track.title.as_deref(),
+                                    );
+                                    let vname = OsString::from(&vname_str);
+                                    let track_ino = self.get_or_alloc_ino(NodeKey::VirtualTrack {
+                                        source_rel: child_rel.clone(),
+                                        track_num: track.num,
+                                        vname: vname.clone(),
+                                    });
+                                    let vpath_key = self.vpath_cache_key(&child_rel, &vname);
+                                    self.check_and_invalidate_inode(track_ino, &vpath_key, &digest);
+                                    entries.push((track_ino, FileType::RegularFile, vname));
+                                }
+                                continue;
                             }
-                            for track in &album.cue.tracks {
-                                let vname_str = self.naming.track_filename(
-                                    stem,
-                                    ext,
-                                    track.num,
-                                    track.title.as_deref(),
-                                );
-                                let vname = OsString::from(&vname_str);
-                                let track_ino = self.get_or_alloc_ino(NodeKey::VirtualTrack {
-                                    source_rel: child_rel.clone(),
-                                    track_num: track.num,
-                                    vname: vname.clone(),
-                                });
-                                let vpath_key = self.vpath_cache_key(&child_rel, &vname);
-                                self.check_and_invalidate_inode(track_ino, &vpath_key, &digest);
-                                entries.push((track_ino, FileType::RegularFile, vname));
+                            Ok((_digest, None)) => {}
+                            Err(err) => {
+                                if self.verbose || self.debug {
+                                    eprintln!(
+                                        "trackfs-plan: I/O error loading album '{}' during readdir: {err}",
+                                        child_abs.display()
+                                    );
+                                }
+                                reply.error(libc::EIO);
+                                return;
                             }
-                            continue;
                         }
                     }
                 }
@@ -1394,23 +1620,8 @@ impl Filesystem for TrackFs {
                 source_rel,
                 track_num,
                 vname,
-            } => match self.get_or_build_track(ino, &source_rel, track_num, &vname) {
-                Ok(TrackBacking::VirtualPlan { plan, source_path }) => {
-                    match File::open(&source_path) {
-                        Ok(source_file) => OpenHandle::VirtualPlan { plan, source_file },
-                        Err(err) => {
-                            reply.error(errno_from_io(&err));
-                            return;
-                        }
-                    }
-                }
-                Ok(TrackBacking::TempFile(temp)) => match File::open(&temp.path) {
-                    Ok(file) => OpenHandle::FallbackFile { file, _temp: temp },
-                    Err(err) => {
-                        reply.error(errno_from_io(&err));
-                        return;
-                    }
-                },
+            } => match self.open_virtual_track(ino, &source_rel, track_num, &vname) {
+                Ok(handle) => handle,
                 Err(errno) => {
                     reply.error(errno);
                     return;
@@ -1452,9 +1663,11 @@ impl Filesystem for TrackFs {
             OpenHandle::RegularFile(file) | OpenHandle::FallbackFile { file, .. } => {
                 read_up_to_at(file, offset_u64, &mut buf)
             }
-            OpenHandle::VirtualPlan { plan, source_file } => {
-                plan.read_at(source_file, offset_u64, &mut buf)
-            }
+            OpenHandle::VirtualPlan {
+                plan,
+                source_file,
+                source_id,
+            } => read_virtual_plan(plan, source_file, *source_id, offset_u64, &mut buf),
         };
 
         match read_res {
@@ -1516,6 +1729,53 @@ impl Filesystem for TrackFs {
     }
 }
 
+fn source_identity_from_sig(
+    sig: &cue::FreshnessSignature,
+    source_abs: &Path,
+) -> Result<SourceIdentity, libc::c_int> {
+    if let Some((_, Some(stat))) = sig.entries.first() {
+        return Ok(SourceIdentity::from_file_stat(stat));
+    }
+    let meta = fs::metadata(source_abs).map_err(|e| errno_from_io(&e))?;
+    Ok(SourceIdentity::from_metadata(&meta))
+}
+
+fn read_touches_interior(plan: &VirtualFlacPlan, offset: u64, len: usize) -> bool {
+    if len == 0 || plan.is_empty() || offset >= plan.len() || plan.interior.is_empty() {
+        return false;
+    }
+    let end = offset.saturating_add(len as u64).min(plan.len());
+    let prefix_end = plan.prefix_len() as u64;
+    offset < plan.tail_offset && end > prefix_end
+}
+
+fn verify_source_in_place(source_file: &File, expected: SourceIdentity) -> io::Result<()> {
+    let meta = source_file.metadata()?;
+    if expected.matches_in_place(&meta) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+}
+
+fn read_virtual_plan(
+    plan: &VirtualFlacPlan,
+    source_file: &File,
+    source_id: SourceIdentity,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let touches_interior = read_touches_interior(plan, offset, buf.len());
+    if touches_interior {
+        verify_source_in_place(source_file, source_id)?;
+    }
+    let n = plan.read_at(source_file, offset, buf)?;
+    if touches_interior {
+        verify_source_in_place(source_file, source_id)?;
+    }
+    Ok(n)
+}
+
 fn read_up_to_at(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0usize;
     while total < buf.len() {
@@ -1532,9 +1792,125 @@ fn read_up_to_at(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<usi
     Ok(total)
 }
 
-fn parse_album_file(source_abs: &Path, debug: bool) -> Option<ParsedAlbum> {
+struct IoCapturingReader<R> {
+    inner: R,
+    last_io_error: Option<io::Error>,
+}
+
+impl<R> IoCapturingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            last_io_error: None,
+        }
+    }
+
+    fn record_error(&mut self, err: &io::Error) {
+        if err.kind() != io::ErrorKind::Interrupted && self.last_io_error.is_none() {
+            self.last_io_error = Some(clone_io_error(err));
+        }
+    }
+
+    fn take_io_error(&mut self) -> Option<io::Error> {
+        self.last_io_error.take()
+    }
+}
+
+fn clone_io_error(err: &io::Error) -> io::Error {
+    if let Some(code) = err.raw_os_error() {
+        io::Error::from_raw_os_error(code)
+    } else {
+        io::Error::new(err.kind(), err.to_string())
+    }
+}
+
+impl<R: Read> Read for IoCapturingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                self.record_error(&err);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for IoCapturingReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self.inner.seek(pos) {
+            Ok(offset) => Ok(offset),
+            Err(err) => {
+                self.record_error(&err);
+                Err(err)
+            }
+        }
+    }
+}
+
+fn find_accompanying_cue_checked(source_abs: &Path) -> io::Result<Option<PathBuf>> {
+    let stem = match (source_abs.parent(), source_abs.file_stem()) {
+        (Some(parent), Some(s)) => parent.join(s),
+        (None, Some(s)) => PathBuf::from(s),
+        _ => source_abs.to_path_buf(),
+    };
+    for base in [source_abs, stem.as_path()] {
+        for ext in cue::CUE_FILE_EXTS {
+            let mut os = base.as_os_str().to_os_string();
+            os.push(ext);
+            let candidate = PathBuf::from(os);
+            match fs::metadata(&candidate) {
+                Ok(_) => return Ok(Some(candidate)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn load_external_cue_checked(
+    source_abs: &Path,
+) -> io::Result<Option<Result<CueSheet, cue::CueError>>> {
+    let Some(cue_path) = find_accompanying_cue_checked(source_abs)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    File::open(&cue_path)?.read_to_end(&mut bytes)?;
+    let text = cue::decode_cue_bytes(&bytes);
+    Ok(Some(CueSheet::parse(&text)))
+}
+
+fn parse_album_file(source_abs: &Path, debug: bool) -> io::Result<Option<ParsedAlbum>> {
+    let mut file = File::open(source_abs)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 4 {
+        return Ok(None);
+    }
+
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+
     // 1. Try native FLAC metadata first.
-    if let Ok(flac_meta) = FlacSourceMeta::read_path(source_abs) {
+    if &magic == b"fLaC" {
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = IoCapturingReader::new(BufReader::new(file));
+        let flac_meta = match FlacSourceMeta::read_from(&mut reader, file_len) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if let Some(io_err) = reader.take_io_error() {
+                    return Err(io_err);
+                }
+                if debug {
+                    eprintln!(
+                        "trackfs-plan: ignoring invalid FLAC metadata in '{}': {err}",
+                        source_abs.display()
+                    );
+                }
+                return Ok(None);
+            }
+        };
+
         let cue = match flac_meta.cuesheet() {
             Some(embedded) => match CueSheet::parse(embedded) {
                 Ok(sheet) => sheet,
@@ -1545,101 +1921,116 @@ fn parse_album_file(source_abs: &Path, debug: bool) -> Option<ParsedAlbum> {
                             source_abs.display()
                         );
                     }
-                    return None;
+                    return Ok(None);
                 }
             },
-            None => match cue::load_external_cue(source_abs) {
-                Ok(Some(sheet)) => sheet,
-                Ok(None) => return None,
-                Err(err) => {
+            None => match load_external_cue_checked(source_abs)? {
+                Some(Ok(sheet)) => sheet,
+                None => return Ok(None),
+                Some(Err(err)) => {
                     if debug {
                         eprintln!(
                             "trackfs-plan: ignoring invalid external CUE for '{}': {err}",
                             source_abs.display()
                         );
                     }
-                    return None;
+                    return Ok(None);
                 }
             },
         };
         if cue.tracks.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let boundaries = match cue.sample_boundaries(u64::from(flac_meta.rate), flac_meta.total_samples)
-        {
-            Ok(b) => b,
-            Err(err) => {
-                if debug {
-                    eprintln!(
-                        "trackfs-plan: invalid CUE boundaries for '{}': {err}",
-                        source_abs.display()
-                    );
+        let boundaries =
+            match cue.sample_boundaries(u64::from(flac_meta.rate), flac_meta.total_samples) {
+                Ok(b) => b,
+                Err(err) => {
+                    if debug {
+                        eprintln!(
+                            "trackfs-plan: invalid CUE boundaries for '{}': {err}",
+                            source_abs.display()
+                        );
+                    }
+                    return Ok(None);
                 }
-                return None;
-            }
-        };
-        return Some(ParsedAlbum {
+            };
+        return Ok(Some(ParsedAlbum {
             audio: AlbumAudioMeta::Flac(flac_meta),
             cue,
             boundaries,
-        });
+        }));
     }
 
     // 2. Try RIFF/WAVE metadata + external CUE.
-    if let Ok(wave_meta) = parse_wave_meta(source_abs) {
-        let cue = match cue::load_external_cue(source_abs) {
-            Ok(Some(sheet)) => sheet,
-            Ok(None) => return None,
-            Err(err) => {
+    if &magic == b"RIFF" {
+        file.seek(SeekFrom::Start(0))?;
+        let Some(wave_meta) = parse_wave_meta_from_file(&mut file, file_len)? else {
+            return Ok(None);
+        };
+        let cue = match load_external_cue_checked(source_abs)? {
+            Some(Ok(sheet)) => sheet,
+            None => return Ok(None),
+            Some(Err(err)) => {
                 if debug {
                     eprintln!(
                         "trackfs-plan: ignoring invalid external CUE for WAVE '{}': {err}",
                         source_abs.display()
                     );
                 }
-                return None;
+                return Ok(None);
             }
         };
         if cue.tracks.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let boundaries = match cue.sample_boundaries(u64::from(wave_meta.rate), wave_meta.total_samples)
-        {
-            Ok(b) => b,
-            Err(err) => {
-                if debug {
-                    eprintln!(
-                        "trackfs-plan: invalid CUE boundaries for WAVE '{}': {err}",
-                        source_abs.display()
-                    );
+        let boundaries =
+            match cue.sample_boundaries(u64::from(wave_meta.rate), wave_meta.total_samples) {
+                Ok(b) => b,
+                Err(err) => {
+                    if debug {
+                        eprintln!(
+                            "trackfs-plan: invalid CUE boundaries for WAVE '{}': {err}",
+                            source_abs.display()
+                        );
+                    }
+                    return Ok(None);
                 }
-                return None;
-            }
-        };
-        return Some(ParsedAlbum {
+            };
+        return Ok(Some(ParsedAlbum {
             audio: AlbumAudioMeta::Wave(wave_meta),
             cue,
             boundaries,
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
+#[cfg(test)]
 fn parse_wave_meta(path: &Path) -> Result<WaveMeta, String> {
     let mut file = File::open(path).map_err(|e| format!("open WAVE: {e}"))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("stat WAVE: {e}"))?
         .len();
+    parse_wave_meta_from_file(&mut file, file_len)
+        .map_err(|e| format!("read WAVE: {e}"))?
+        .ok_or_else(|| "invalid or unsupported WAVE file".to_string())
+}
+
+fn parse_wave_meta_from_file(file: &mut File, file_len: u64) -> io::Result<Option<WaveMeta>> {
     if file_len < 44 {
-        return Err("file too short to be WAVE".to_string());
+        return Ok(None);
     }
     let mut riff = [0u8; 12];
-    file.read_exact(&mut riff)
-        .map_err(|e| format!("read WAVE header: {e}"))?;
+    if let Err(err) = file.read_exact(&mut riff) {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(err);
+    }
     if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE file".to_string());
+        return Ok(None);
     }
 
     let mut fmt_info: Option<(u32, u8, u8, u16)> = None;
@@ -1647,11 +2038,13 @@ fn parse_wave_meta(path: &Path) -> Result<WaveMeta, String> {
     let mut pos = 12u64;
 
     while pos + 8 <= file_len {
-        file.seek(SeekFrom::Start(pos))
-            .map_err(|e| format!("seek WAVE chunk: {e}"))?;
+        file.seek(SeekFrom::Start(pos))?;
         let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            break;
+        if let Err(err) = file.read_exact(&mut hdr) {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                break;
+            }
+            return Err(err);
         }
         let chunk_id = &hdr[0..4];
         let chunk_size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
@@ -1664,8 +2057,12 @@ fn parse_wave_meta(path: &Path) -> Result<WaveMeta, String> {
         if chunk_id == b"fmt " && chunk_size >= 16 {
             let read_len = (chunk_size as usize).min(40);
             let mut buf = vec![0u8; read_len];
-            file.read_exact(&mut buf)
-                .map_err(|e| format!("read WAVE fmt chunk: {e}"))?;
+            if let Err(err) = file.read_exact(&mut buf) {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
             let audio_format = u16::from_le_bytes([buf[0], buf[1]]);
             let channels = u16::from_le_bytes([buf[2], buf[3]]);
             let sample_rate = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -1685,7 +2082,7 @@ fn parse_wave_meta(path: &Path) -> Result<WaveMeta, String> {
                 || bits < 4
                 || bits > 32
             {
-                return Err("unsupported WAVE format parameters".to_string());
+                return Ok(None);
             }
             fmt_info = Some((sample_rate, channels as u8, bits as u8, block_align));
         } else if chunk_id == b"data" {
@@ -1699,19 +2096,22 @@ fn parse_wave_meta(path: &Path) -> Result<WaveMeta, String> {
         pos = payload_start.saturating_add(padded);
     }
 
-    let (rate, channels, depth, block_align) =
-        fmt_info.ok_or_else(|| "WAVE missing fmt chunk".to_string())?;
-    let bytes = data_bytes.ok_or_else(|| "WAVE missing data chunk".to_string())?;
+    let Some((rate, channels, depth, block_align)) = fmt_info else {
+        return Ok(None);
+    };
+    let Some(bytes) = data_bytes else {
+        return Ok(None);
+    };
     let total_samples = bytes / u64::from(block_align);
     if total_samples == 0 {
-        return Err("WAVE contains zero audio samples".to_string());
+        return Ok(None);
     }
-    Ok(WaveMeta {
+    Ok(Some(WaveMeta {
         rate,
         channels,
         depth,
         total_samples,
-    })
+    }))
 }
 
 fn find_external_art(source_abs: &Path) -> Option<PathBuf> {
@@ -1768,6 +2168,70 @@ fn create_unique_temp_file(prefix: &str) -> io::Result<PathBuf> {
     ))
 }
 
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_children_with_timeout(
+    children: &mut [(&str, Child)],
+    timeout: Duration,
+) -> Result<Vec<ExitStatus>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
+    let mut poll_delay = Duration::from_millis(2);
+
+    loop {
+        let mut all_done = true;
+        for (idx, (label, child)) in children.iter_mut().enumerate() {
+            if statuses[idx].is_some() {
+                continue;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    statuses[idx] = Some(status);
+                }
+                Ok(None) => {
+                    all_done = false;
+                }
+                Err(err) => {
+                    let msg = format!("wait flac {label}: {err}");
+                    for (j, (_, other)) in children.iter_mut().enumerate() {
+                        if statuses[j].is_none() {
+                            kill_and_reap(other);
+                        }
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+
+        if all_done {
+            return Ok(statuses
+                .into_iter()
+                .map(|s| s.expect("all child statuses populated"))
+                .collect());
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            for (j, (_, child)) in children.iter_mut().enumerate() {
+                if statuses[j].is_none() {
+                    kill_and_reap(child);
+                }
+            }
+            return Err(format!(
+                "flac fallback subprocess timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(poll_delay.min(remaining));
+        poll_delay = (poll_delay * 2).min(CHILD_POLL_INTERVAL);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_fallback_flac(
     source_path: &Path,
@@ -1799,10 +2263,10 @@ fn encode_fallback_flac(
             .spawn()
             .map_err(|e| format!("spawn flac decoder: {e}"))?;
 
-        let decoder_stdout = decoder
-            .stdout
-            .take()
-            .ok_or_else(|| "missing flac decoder stdout pipe".to_string())?;
+        let Some(decoder_stdout) = decoder.stdout.take() else {
+            kill_and_reap(&mut decoder);
+            return Err("missing flac decoder stdout pipe".to_string());
+        };
 
         let mut enc_cmd = Command::new("flac");
         enc_cmd.args(["-sf0", "--no-padding"]);
@@ -1811,23 +2275,25 @@ fn encode_fallback_flac(
             arg.push(art.as_os_str());
             enc_cmd.arg(arg);
         }
-        let enc_status = enc_cmd
+        let encoder = match enc_cmd
             .arg("-o")
             .arg(&raw_path)
             .arg("-")
             .stdin(Stdio::from(decoder_stdout))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        let dec_status = decoder.wait();
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                kill_and_reap(&mut decoder);
+                return Err(format!("spawn flac encoder: {e}"));
+            }
+        };
 
-        let enc_ok = enc_status
-            .map_err(|e| format!("run flac encoder: {e}"))?
-            .success();
-        let dec_ok = dec_status
-            .map_err(|e| format!("wait flac decoder: {e}"))?
-            .success();
-        if !enc_ok || !dec_ok {
+        let mut children = [("decoder", decoder), ("encoder", encoder)];
+        let statuses = wait_children_with_timeout(&mut children, FALLBACK_ENCODE_TIMEOUT)?;
+        if !statuses[0].success() || !statuses[1].success() {
             return Err("flac decode/encode pipeline failed".to_string());
         }
     } else {
@@ -1843,16 +2309,19 @@ fn encode_fallback_flac(
             arg.push(art.as_os_str());
             enc_cmd.arg(arg);
         }
-        let status = enc_cmd
+        let encoder = enc_cmd
             .arg("-o")
             .arg(&raw_path)
             .arg(source_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("run flac encoder on WAVE: {e}"))?;
-        if !status.success() {
+            .spawn()
+            .map_err(|e| format!("spawn flac encoder on WAVE: {e}"))?;
+
+        let mut children = [("encoder", encoder)];
+        let statuses = wait_children_with_timeout(&mut children, FALLBACK_ENCODE_TIMEOUT)?;
+        if !statuses[0].success() {
             return Err("flac WAVE encode failed".to_string());
         }
     }
@@ -2069,6 +2538,14 @@ fn file_type_from_metadata(meta: &fs::Metadata) -> FileType {
     }
 }
 
+fn metadata_mtime_ns(meta: &fs::Metadata) -> i128 {
+    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+}
+
+fn metadata_ctime_ns(meta: &fs::Metadata) -> i128 {
+    i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+}
+
 fn unix_system_time(secs: i64, nsecs: i64) -> SystemTime {
     let nsecs = nsecs.clamp(0, 999_999_999) as u32;
     if secs >= 0 {
@@ -2090,6 +2567,51 @@ fn unix_system_time(secs: i64, nsecs: i64) -> SystemTime {
                 .unwrap_or(UNIX_EPOCH)
         }
     }
+}
+
+fn unix_system_time_from_ns(ns: i128) -> SystemTime {
+    let secs = ns.div_euclid(1_000_000_000);
+    let nsecs = ns.rem_euclid(1_000_000_000);
+    let secs_i64 = i64::try_from(secs).unwrap_or(if secs < 0 { i64::MIN } else { i64::MAX });
+    unix_system_time(secs_i64, nsecs as i64)
+}
+
+fn virtual_track_timestamps(
+    source_abs: &Path,
+    source_meta: &fs::Metadata,
+    freshness_sig: &cue::FreshnessSignature,
+) -> (SystemTime, SystemTime) {
+    let mut max_mtime_ns = metadata_mtime_ns(source_meta);
+    let mut max_ctime_ns = metadata_ctime_ns(source_meta);
+
+    for (_, stat) in &freshness_sig.entries {
+        if let Some(s) = stat {
+            if s.mtime_ns > max_mtime_ns {
+                max_mtime_ns = s.mtime_ns;
+            }
+            if s.ctime_ns > max_ctime_ns {
+                max_ctime_ns = s.ctime_ns;
+            }
+        }
+    }
+
+    if let Some(parent) = source_abs.parent() {
+        if let Ok(parent_meta) = fs::metadata(parent) {
+            let parent_mtime_ns = metadata_mtime_ns(&parent_meta);
+            let parent_ctime_ns = metadata_ctime_ns(&parent_meta);
+            if parent_mtime_ns > max_mtime_ns {
+                max_mtime_ns = parent_mtime_ns;
+            }
+            if parent_ctime_ns > max_ctime_ns {
+                max_ctime_ns = parent_ctime_ns;
+            }
+        }
+    }
+
+    (
+        unix_system_time_from_ns(max_mtime_ns),
+        unix_system_time_from_ns(max_ctime_ns),
+    )
 }
 
 fn file_attr_from_metadata(ino: u64, meta: &fs::Metadata) -> FileAttr {
@@ -2326,5 +2848,302 @@ mod tests {
             sha256_hex(&[b"abc"]),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn write_test_wav(path: &Path) {
+        let mut bytes = Vec::new();
+        let data_len: u32 = 44100 * 4; // 1 sec stereo 16-bit
+        let riff_size: u32 = 36 + data_len;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        bytes.extend_from_slice(&44100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // bps
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(bytes.len() + data_len as usize, 0);
+        fs::write(path, &bytes).unwrap();
+    }
+
+    fn make_test_fs(root: &Path) -> TrackFs {
+        let naming = NamingConfig::new(
+            naming::DEFAULT_TRACK_SEPARATOR,
+            naming::DEFAULT_MAX_TITLE_LEN,
+            naming::DEFAULT_ALBUM_EXTENSION,
+            false,
+            naming::DEFAULT_TRACK_EXTENSION,
+        )
+        .unwrap();
+        let ignore_tags = cue::compile_ignore_tags_regex(cue::DEFAULT_IGNORE_TAGS).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(4);
+        TrackFs::new(
+            root.to_path_buf(),
+            root.to_path_buf(),
+            naming,
+            ignore_tags,
+            cue::DEFAULT_IGNORE_TAGS.to_string(),
+            false,
+            None,
+            None,
+            false,
+            false,
+            tx,
+        )
+    }
+
+    #[test]
+    fn byte_weighted_lru_enforces_byte_budget_and_entry_cap() {
+        let mut cache = LruCache::with_byte_budget(256, 100);
+        cache.insert_weighted("a", 1, 40);
+        cache.insert_weighted("b", 2, 40);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.current_bytes(), 80);
+
+        // Touch "a" so "b" becomes LRU.
+        assert_eq!(cache.get(&"a"), Some(&1));
+
+        // Adding 40 bytes exceeds 100 -> must evict "b", keeping "a" and "c".
+        cache.insert_weighted("c", 3, 40);
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.get(&"c"), Some(&3));
+        assert_eq!(cache.current_bytes(), 80);
+
+        // Adding 70 bytes requires evicting both "a" and "c" to fit within 100 bytes.
+        cache.insert_weighted("d", 4, 70);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&"a"), None);
+        assert_eq!(cache.get(&"c"), None);
+        assert_eq!(cache.get(&"d"), Some(&4));
+        assert_eq!(cache.current_bytes(), 70);
+
+        // Single oversized entry (> budget) must not be cached or evict existing entries.
+        cache.insert_weighted("oversized", 99, 101);
+        assert_eq!(cache.get(&"oversized"), None);
+        assert_eq!(cache.get(&"d"), Some(&4));
+        assert_eq!(cache.current_bytes(), 70);
+
+        // Replacing an existing key updates byte total accurately.
+        cache.insert_weighted("d", 40, 30);
+        assert_eq!(cache.get(&"d"), Some(&40));
+        assert_eq!(cache.current_bytes(), 30);
+
+        // retain() recomputes byte total accurately.
+        cache.insert_weighted("e", 5, 25);
+        assert_eq!(cache.current_bytes(), 55);
+        cache.retain(|k, _| *k == "e");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), 25);
+
+        // Entry cap is still enforced even when byte weights fit comfortably.
+        let mut entry_capped = LruCache::with_byte_budget(2, 1024);
+        entry_capped.insert_weighted("x", 1, 10);
+        entry_capped.insert_weighted("y", 2, 10);
+        entry_capped.insert_weighted("z", 3, 10);
+        assert_eq!(entry_capped.len(), 2);
+        assert_eq!(entry_capped.get(&"x"), None);
+        assert_eq!(entry_capped.current_bytes(), 20);
+
+        // Verify VirtualFlacPlan memory accounting formula.
+        let plan = VirtualFlacPlan {
+            prefix: vec![0u8; 512],
+            interior: vec![
+                virtual_flac::InteriorFrame {
+                    virtual_offset: 512,
+                    header: vec![0u8; 8],
+                    source_payload_offset: 100,
+                    payload_len: 1000,
+                    crc16: [0, 0],
+                };
+                10
+            ],
+            tail: vec![0u8; 128],
+            tail_offset: 512 + 10100,
+            total_len: 512 + 10100 + 128,
+        };
+        assert_eq!(virtual_plan_memory_bytes(&plan), 512 + 128 + 10 * 64);
+    }
+
+    #[test]
+    fn transient_io_error_is_not_negative_cached_and_self_heals() {
+        let dir = std::env::temp_dir().join(format!(
+            "trackfs-transient-io-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut track_fs = make_test_fs(&dir);
+
+        // 1. Genuinely no CUE -> Ok(None) IS negative-cached.
+        let no_cue_wav = dir.join("single.wav");
+        write_test_wav(&no_cue_wav);
+        let (no_cue_digest, res_none) = track_fs.load_album(&no_cue_wav).unwrap();
+        assert!(res_none.is_none());
+        assert!(track_fs
+            .album_cache
+            .entries
+            .contains_key(&(no_cue_wav.clone(), no_cue_digest)));
+
+        // 2. Transient I/O error reading CUE (directory at CUE path yields EISDIR even as root)
+        //    -> returns Err, does NOT negative-cache, and self-heals once replaced by valid CUE.
+        let album_wav = dir.join("album.wav");
+        write_test_wav(&album_wav);
+        let cue_path = dir.join("album.cue");
+        fs::create_dir(&cue_path).unwrap();
+
+        let err_digest = cue::freshness_signature(&album_wav).unwrap().digest_hex();
+        let err = track_fs
+            .load_album_with_digest(&album_wav, &err_digest)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+        assert!(!track_fs
+            .album_cache
+            .entries
+            .contains_key(&(album_wav.clone(), err_digest)));
+
+        // Replace directory with valid CUE sheet -> self-heals immediately on next access.
+        fs::remove_dir(&cue_path).unwrap();
+        fs::write(
+            &cue_path,
+            "TITLE \"Test Album\"\nFILE \"album.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let (_ok_digest, loaded) = track_fs.load_album(&album_wav).unwrap();
+        let album = loaded.expect("album should self-heal after transient I/O error clears");
+        assert_eq!(album.cue.tracks.len(), 1);
+    }
+
+    #[test]
+    fn virtual_plan_read_returns_eio_on_in_place_mutation() {
+        let dir = std::env::temp_dir().join(format!(
+            "trackfs-gen-read-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let src = dir.join("source.bin");
+        fs::write(&src, b"HEADER____PAYLOAD_BYTES____END").unwrap();
+        let file = File::open(&src).unwrap();
+        let id = SourceIdentity::from_metadata(&file.metadata().unwrap());
+
+        let plan = VirtualFlacPlan {
+            prefix: b"fLaC".to_vec(),
+            interior: vec![virtual_flac::InteriorFrame {
+                virtual_offset: 4,
+                header: b"HDR".to_vec(),
+                source_payload_offset: 10,
+                payload_len: 13,
+                crc16: [0xaa, 0xbb],
+            }],
+            tail: b"TAIL".to_vec(),
+            tail_offset: 4 + 3 + 13 + 2,
+            total_len: 4 + 3 + 13 + 2 + 4,
+        };
+
+        let mut buf = vec![0u8; plan.len() as usize];
+        let n = read_virtual_plan(&plan, &file, id, 0, &mut buf).unwrap();
+        assert_eq!(n, buf.len());
+        assert_eq!(&buf[7..20], b"PAYLOAD_BYTES");
+
+        // Mutate the source file in place (changing size and mtime).
+        let mut writer = OpenOptions::new().write(true).append(true).open(&src).unwrap();
+        writer.write_all(b"MUTATED").unwrap();
+        writer.flush().unwrap();
+
+        let mut buf2 = vec![0u8; 16];
+        let err = read_virtual_plan(&plan, &file, id, 4, &mut buf2).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn wait_children_with_timeout_kills_stalled_subprocess() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let mut children = [("stalled", child)];
+        let err = wait_children_with_timeout(&mut children, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn virtual_track_timestamps_reflect_sidecar_edit_and_removal() {
+        let dir = std::env::temp_dir().join(format!(
+            "trackfs-sidecar-ts-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let wav = dir.join("album.wav");
+        let cue = dir.join("album.cue");
+        let art = dir.join("folder.jpg");
+        write_test_wav(&wav);
+        fs::write(&cue, "TITLE \"A\"\n").unwrap();
+        fs::write(&art, b"jpg-v1").unwrap();
+
+        let meta0 = fs::symlink_metadata(&wav).unwrap();
+        let sig0 = cue::freshness_signature(&wav).unwrap();
+        let (mtime0, ctime0) = virtual_track_timestamps(&wav, &meta0, &sig0);
+
+        // Wait briefly and apply a same-length in-place CUE edit.
+        thread::sleep(Duration::from_millis(30));
+        fs::write(&cue, "TITLE \"B\"\n").unwrap();
+        let sig1 = cue::freshness_signature(&wav).unwrap();
+        let (mtime1, ctime1) = virtual_track_timestamps(&wav, &meta0, &sig1);
+        assert!(mtime1 > mtime0, "expected mtime1 ({mtime1:?}) > mtime0 ({mtime0:?})");
+        assert!(ctime1 >= ctime0);
+
+        // Wait briefly and remove folder.jpg -> parent dir mtime advances virtual track mtime.
+        thread::sleep(Duration::from_millis(30));
+        fs::remove_file(&art).unwrap();
+        let sig2 = cue::freshness_signature(&wav).unwrap();
+        let (mtime2, ctime2) = virtual_track_timestamps(&wav, &meta0, &sig2);
+        assert!(mtime2 > mtime1, "expected mtime2 ({mtime2:?}) > mtime1 ({mtime1:?})");
+        assert!(ctime2 >= ctime1);
     }
 }
