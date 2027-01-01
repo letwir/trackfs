@@ -129,7 +129,7 @@ pub(super) struct Frame {
     pub block: u16,
     pub bytes: Vec<u8>,
     pub(super) payload: usize,
-    assignment: u8,
+    pub(super) assignment: u8,
 }
 impl Frame {
     pub fn read(reader: &mut impl Read, stream: &Stream, first: bool) -> Result<Self> {

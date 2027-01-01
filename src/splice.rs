@@ -1,23 +1,25 @@
-//! Lossless, audio-only native FLAC splicing. Only the two cut frames are decoded;
-//! complete interior subframe bytes are copied, with new sample-number headers.
+//! Lossless, audio-only native FLAC splicing with pure-Rust RFC 9639 boundary
+//! frame decoding and zero external `flac` subprocesses. Only the two cut frames
+//! are decoded in memory; complete interior subframe bytes are copied, with new
+//! sample-number headers.
 //!
 //! Fixed-block 16/24-bit mono/stereo only. Unsupported profiles and output blocks
 //! below 16 samples return `false`; callers must discard output on false/error.
-//! Memory is bounded by a frame (2 MiB), a 256 KiB seek window, and two boundary
-//! PCM blocks. Seeking uses a nearby seek point or validated byte bisection, not
-//! an album-wide index. Bisection can read up to ~64 seek windows per call; CLI
-//! boundary decoding may itself scan from the preceding seek point. No caching
-//! across tracks is attempted. CRC checks cover frames actually used, not the
-//! unrequested remainder of an album. MD5 is deliberately unset, not verified.
+//! Memory is bounded by a frame (2 MiB), a 256 KiB seek window, and the decoded
+//! boundary frame channels/PCM slice. Seeking uses a nearby seek point or
+//! validated byte bisection, not an album-wide index. Bisection can read up to
+//! ~64 seek windows per call. No caching across tracks is attempted. CRC checks
+//! cover frames actually used, not the unrequested remainder of an album. MD5 is
+//! deliberately unset, not verified.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+#[path = "splice/decode.rs"]
+mod decode;
 #[path = "splice/format.rs"]
 mod format;
-#[path = "splice/process.rs"]
-mod process;
 use format::{Frame, Stream};
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -116,7 +118,12 @@ fn splice_inner(source: &Path, start: u64, end: u64, output: &mut impl Write) ->
         if from == frame.sample && until == frame_end {
             frame.write(output, emitted)?;
         } else {
-            let pcm = process::decode(source, from, until, &stream)?;
+            let pcm = decode::decode_slice(
+                &frame,
+                &stream,
+                (from - frame.sample) as usize,
+                count as usize,
+            )?;
             format::write_verbatim(output, &stream, emitted, count as u16, &pcm)?;
         }
         emitted = emitted.checked_add(count).ok_or_else(|| invalid("output sample overflow"))?;
