@@ -1,11 +1,35 @@
+mod cue;
+#[cfg(unix)]
+mod fuse_fs;
 mod index;
+mod naming;
 mod splice;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod virtual_flac;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountConfig {
+    pub source: PathBuf,
+    pub mountpoint: PathBuf,
+    pub separator: String,
+    pub extension: String,
+    pub ignore_tags: String,
+    pub keep_album: bool,
+    pub title_length: usize,
+    pub root_allowed: bool,
+    pub index_db: Option<PathBuf>,
+    pub reuse_frames: bool,
+    pub allow_other: bool,
+    pub verbose: bool,
+    pub debug: bool,
+}
 
 const HELP: &str = "Usage: trackfs-plan RATE TOTAL_SAMPLES START_FRAME...\n\
 Plan sample boundaries from absolute CUE frames (75 frames/second).\n\
@@ -23,7 +47,21 @@ trackfs-plan index-put DB KEY GENERATION SIZE\n\
   Use a trusted private directory (on Windows, restrict its inherited ACL).\n\
 trackfs-plan splice SOURCE START END\n\
   Write raw FLAC for the exclusive sample range [START, END) to stdout.\n\
-  Exit: 0 success, 3 unsupported (caller may fall back), 1 operational failure.\n";
+  Exit: 0 success, 3 unsupported (caller may fall back), 1 operational failure.\n\
+trackfs-plan mount [options] SOURCE MOUNT\n\
+  Mount a read-only native FUSE filesystem mapping FLAC/WAVE+CUE albums to virtual FLAC tracks.\n\
+  Options:\n\
+    -s, --separator SEP       Track filename separator (default: \".#-#.\")\n\
+    -e, --extension REGEX     Album extension regex (default: \"(?i:\\.flac|\\.wav)\")\n\
+    -i, --ignore-tags REGEX   Vorbis tags excluded from tracks (default: \"CUE_TRACK.*\")\n\
+    -k, --keep-album          Keep original album files alongside virtual tracks\n\
+    -t, --title-length N      Max characters of track title in filename (default: 20)\n\
+    --root-allowed            Allow mounting as root (euid 0)\n\
+    --index-db DB             Opt-in private SQLite WAL exact-size index outside SOURCE/MOUNT\n\
+    --reuse-frames            Accept frame-reuse mode (native zero-copy default)\n\
+    --no-allow-other          Do not pass allow_other / auto_unmount FUSE mount options\n\
+    -v, --verbose             Enable verbose diagnostic logging\n\
+    -d, --debug               Enable debug diagnostic logging\n";
 
 fn decimal(value: &str, name: &str) -> Result<u64, String> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -131,8 +169,230 @@ fn text<'a>(argument: &'a OsStr, name: &str) -> Result<&'a str, CliError> {
         .ok_or_else(|| CliError::usage(format!("{name} must be UTF-8")))
 }
 
+fn parse_usize_decimal(value: &str, name: &str) -> Result<usize, CliError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CliError::usage(format!(
+            "{name} must be an unsigned decimal integer"
+        )));
+    }
+    value
+        .parse::<usize>()
+        .map_err(|_| CliError::usage(format!("{name} exceeds the usize range")))
+}
+
+fn next_option_value<'a>(
+    args: &'a [OsString],
+    idx: &mut usize,
+    opt: &str,
+) -> Result<&'a OsStr, CliError> {
+    *idx += 1;
+    args.get(*idx)
+        .map(OsString::as_os_str)
+        .ok_or_else(|| CliError::usage(format!("option {opt} requires a value")))
+}
+
+enum MountParse {
+    Help,
+    Run(MountConfig),
+}
+
+fn parse_mount_args(args: &[OsString]) -> Result<MountParse, CliError> {
+    let mut separator = naming::DEFAULT_TRACK_SEPARATOR.to_string();
+    let mut extension = naming::DEFAULT_ALBUM_EXTENSION.to_string();
+    let mut ignore_tags = cue::DEFAULT_IGNORE_TAGS.to_string();
+    let mut keep_album = naming::DEFAULT_KEEP_ALBUM;
+    let mut title_length = naming::DEFAULT_MAX_TITLE_LEN;
+    let mut root_allowed = false;
+    let mut index_db: Option<PathBuf> = None;
+    let mut reuse_frames = false;
+    let mut allow_other = true;
+    let mut verbose = false;
+    let mut debug = false;
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut end_of_options = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if !end_of_options {
+            if let Some(s) = arg.to_str() {
+                if s == "--" {
+                    end_of_options = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "-h" || s == "--help" {
+                    return Ok(MountParse::Help);
+                }
+                if s == "-k" || s == "--keep-album" {
+                    keep_album = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "--root-allowed" {
+                    root_allowed = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "--reuse-frames" {
+                    reuse_frames = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "--no-allow-other" {
+                    allow_other = false;
+                    idx += 1;
+                    continue;
+                }
+                if s == "-v" || s == "--verbose" {
+                    verbose = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "-d" || s == "--debug" {
+                    debug = true;
+                    idx += 1;
+                    continue;
+                }
+                if s == "-s" || s == "--separator" {
+                    let val = next_option_value(args, &mut idx, s)?;
+                    separator = text(val, s)?.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if let Some(val) = s.strip_prefix("--separator=") {
+                    separator = val.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if s == "-e" || s == "--extension" {
+                    let val = next_option_value(args, &mut idx, s)?;
+                    extension = text(val, s)?.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if let Some(val) = s.strip_prefix("--extension=") {
+                    extension = val.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if s == "-i" || s == "--ignore-tags" {
+                    let val = next_option_value(args, &mut idx, s)?;
+                    ignore_tags = text(val, s)?.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if let Some(val) = s.strip_prefix("--ignore-tags=") {
+                    ignore_tags = val.to_string();
+                    idx += 1;
+                    continue;
+                }
+                if s == "-t" || s == "--title-length" {
+                    let val = next_option_value(args, &mut idx, s)?;
+                    title_length = parse_usize_decimal(text(val, s)?, "--title-length")?;
+                    idx += 1;
+                    continue;
+                }
+                if let Some(val) = s.strip_prefix("--title-length=") {
+                    title_length = parse_usize_decimal(val, "--title-length")?;
+                    idx += 1;
+                    continue;
+                }
+                if s == "--index-db" {
+                    let val = next_option_value(args, &mut idx, s)?;
+                    index_db = Some(PathBuf::from(val));
+                    idx += 1;
+                    continue;
+                }
+                if let Some(val) = s.strip_prefix("--index-db=") {
+                    index_db = Some(PathBuf::from(val));
+                    idx += 1;
+                    continue;
+                }
+                if s.starts_with('-') && s.len() > 1 {
+                    return Err(CliError::usage(format!(
+                        "unknown mount option '{s}' (see --help)"
+                    )));
+                }
+            }
+        }
+        positionals.push(PathBuf::from(arg));
+        idx += 1;
+    }
+
+    if positionals.len() != 2 {
+        return Err(CliError::usage(
+            "expected mount [options] SOURCE MOUNT (see --help)",
+        ));
+    }
+
+    // Validate regular expressions up front so bad patterns fail with usage exit code 2.
+    naming::NamingConfig::new(
+        &separator,
+        title_length,
+        &extension,
+        keep_album,
+        naming::DEFAULT_TRACK_EXTENSION,
+    )
+    .map_err(|e| CliError::usage(format!("invalid --extension regex: {e}")))?;
+    cue::compile_ignore_tags_regex(&ignore_tags)
+        .map_err(|e| CliError::usage(format!("invalid --ignore-tags regex: {e}")))?;
+
+    let mut pos_iter = positionals.into_iter();
+    let source = pos_iter.next().expect("checked 2 positionals");
+    let mountpoint = pos_iter.next().expect("checked 2 positionals");
+
+    Ok(MountParse::Run(MountConfig {
+        source,
+        mountpoint,
+        separator,
+        extension,
+        ignore_tags,
+        keep_album,
+        title_length,
+        root_allowed,
+        index_db,
+        reuse_frames,
+        allow_other,
+        verbose,
+        debug,
+    }))
+}
+
 fn dispatch(args: &[OsString], stdout: &mut impl Write) -> Result<u8, CliError> {
     match args.first().and_then(|argument| argument.to_str()) {
+        Some("mount") => {
+            match parse_mount_args(&args[1..])? {
+                MountParse::Help => {
+                    stdout
+                        .write_all(HELP.as_bytes())
+                        .map_err(|error| CliError::operation(format!("cannot write stdout: {error}")))?;
+                    stdout
+                        .flush()
+                        .map_err(|error| CliError::operation(format!("cannot flush stdout: {error}")))?;
+                    return Ok(0);
+                }
+                MountParse::Run(config) => {
+                    #[cfg(unix)]
+                    {
+                        if unsafe { libc::geteuid() } == 0 && !config.root_allowed {
+                            return Err(CliError::operation(
+                                "refusing to run with root permissions without --root-allowed",
+                            ));
+                        }
+                        fuse_fs::mount(config).map_err(CliError::operation)?;
+                        return Ok(0);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = config;
+                        return Err(CliError::operation(
+                            "mount subcommand is only supported on Unix systems",
+                        ));
+                    }
+                }
+            }
+        }
         Some("index-init") => {
             if args.len() != 2 {
                 return Err(CliError::usage("expected index-init DB (see --help)"));
@@ -540,5 +800,121 @@ mod tests {
     fn reports_stdout_failures() {
         let mut stdout = io::Cursor::new([0u8; 1]);
         assert!(run(&args(&["75", "100", "0"]), &mut stdout).is_err());
+    }
+
+    #[test]
+    fn mount_cli_parsing_defaults_options_and_errors() {
+        let parsed = match parse_mount_args(&[OsString::from("/src"), OsString::from("/mnt")]).unwrap() {
+            MountParse::Run(cfg) => cfg,
+            MountParse::Help => panic!("expected Run"),
+        };
+        assert_eq!(parsed.source, PathBuf::from("/src"));
+        assert_eq!(parsed.mountpoint, PathBuf::from("/mnt"));
+        assert_eq!(parsed.separator, naming::DEFAULT_TRACK_SEPARATOR);
+        assert_eq!(parsed.extension, naming::DEFAULT_ALBUM_EXTENSION);
+        assert_eq!(parsed.ignore_tags, cue::DEFAULT_IGNORE_TAGS);
+        assert!(!parsed.keep_album);
+        assert_eq!(parsed.title_length, naming::DEFAULT_MAX_TITLE_LEN);
+        assert!(!parsed.root_allowed);
+        assert_eq!(parsed.index_db, None);
+        assert!(!parsed.reuse_frames);
+        assert!(parsed.allow_other);
+        assert!(!parsed.verbose);
+        assert!(!parsed.debug);
+
+        let full_args: Vec<OsString> = [
+            "-s",
+            "._.",
+            "-e",
+            r"(?i:\.flac)",
+            "-i",
+            "COMMENT|CUE_.*",
+            "-k",
+            "-t",
+            "32",
+            "--root-allowed",
+            "--index-db",
+            "/var/tmp/idx.db",
+            "--reuse-frames",
+            "--no-allow-other",
+            "-v",
+            "-d",
+            "--",
+            "-weird-src",
+            "/mnt/out",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let cfg = match parse_mount_args(&full_args).unwrap() {
+            MountParse::Run(cfg) => cfg,
+            MountParse::Help => panic!("expected Run"),
+        };
+        assert_eq!(cfg.separator, "._.");
+        assert_eq!(cfg.extension, r"(?i:\.flac)");
+        assert_eq!(cfg.ignore_tags, "COMMENT|CUE_.*");
+        assert!(cfg.keep_album);
+        assert_eq!(cfg.title_length, 32);
+        assert!(cfg.root_allowed);
+        assert_eq!(cfg.index_db, Some(PathBuf::from("/var/tmp/idx.db")));
+        assert!(cfg.reuse_frames);
+        assert!(!cfg.allow_other);
+        assert!(cfg.verbose);
+        assert!(cfg.debug);
+        assert_eq!(cfg.source, PathBuf::from("-weird-src"));
+        assert_eq!(cfg.mountpoint, PathBuf::from("/mnt/out"));
+
+        let eq_args: Vec<OsString> = [
+            "--separator=--",
+            "--extension=\\.wav",
+            "--ignore-tags=FOO",
+            "--title-length=0",
+            "--index-db=/tmp/sizes.sqlite",
+            "src",
+            "mnt",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let eq_cfg = match parse_mount_args(&eq_args).unwrap() {
+            MountParse::Run(cfg) => cfg,
+            MountParse::Help => panic!("expected Run"),
+        };
+        assert_eq!(eq_cfg.separator, "--");
+        assert_eq!(eq_cfg.extension, r"\.wav");
+        assert_eq!(eq_cfg.ignore_tags, "FOO");
+        assert_eq!(eq_cfg.title_length, 0);
+        assert_eq!(eq_cfg.index_db, Some(PathBuf::from("/tmp/sizes.sqlite")));
+
+        let mut stdout = Vec::new();
+        assert_eq!(
+            dispatch(&[OsString::from("mount"), OsString::from("--help")], &mut stdout).unwrap(),
+            0
+        );
+        let help = String::from_utf8(stdout).unwrap();
+        assert!(help.contains("trackfs-plan mount [options] SOURCE MOUNT"));
+        assert!(help.contains("--no-allow-other"));
+
+        for bad in [
+            vec!["mount"],
+            vec!["mount", "/only-source"],
+            vec!["mount", "/a", "/b", "/c"],
+            vec!["mount", "--unknown", "/a", "/b"],
+            vec!["mount", "-t", "abc", "/a", "/b"],
+            vec!["mount", "-t", "-1", "/a", "/b"],
+            vec!["mount", "-s"],
+            vec!["mount", "--index-db"],
+            vec!["mount", "-e", "[invalid", "/a", "/b"],
+            vec!["mount", "-i", "(invalid", "/a", "/b"],
+        ] {
+            let mut out = Vec::new();
+            let argv: Vec<OsString> = bad.iter().map(OsString::from).collect();
+            assert_eq!(
+                dispatch(&argv, &mut out).unwrap_err().code,
+                2,
+                "expected usage error for {bad:?}"
+            );
+            assert!(out.is_empty());
+        }
     }
 }

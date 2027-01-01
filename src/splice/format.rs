@@ -3,9 +3,9 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 pub(super) const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_METADATA: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_METADATA: u64 = 64 * 1024 * 1024;
 
-pub(super) struct Stream {
+pub(crate) struct Stream {
     pub rate: u32,
     pub channels: u8,
     pub depth: u8,
@@ -124,12 +124,12 @@ impl Stream {
     }
 }
 
-pub(super) struct Frame {
+pub(crate) struct Frame {
     pub sample: u64,
     pub block: u16,
     pub bytes: Vec<u8>,
-    pub(super) payload: usize,
-    pub(super) assignment: u8,
+    pub(crate) payload: usize,
+    pub(crate) assignment: u8,
 }
 impl Frame {
     pub fn read(reader: &mut impl Read, stream: &Stream, first: bool) -> Result<Self> {
@@ -364,7 +364,7 @@ fn subframe(bits: &mut Bits<'_, impl Read>, block: u32, mut depth: u32) -> Resul
     }
 }
 
-fn make_header(sample: u64, block: u16, assignment: u8) -> Result<Vec<u8>> {
+pub(crate) fn make_header(sample: u64, block: u16, assignment: u8) -> Result<Vec<u8>> {
     if sample >= 1u64 << 36 || block == 0 {
         return Err(invalid("output FLAC header limits exceeded"));
     }
@@ -388,7 +388,7 @@ fn encode_number(number: u64, bytes: &mut Vec<u8>) {
     }
 }
 
-pub(super) fn write_verbatim(output: &mut impl Write, stream: &Stream, sample: u64, block: u16, pcm: &[u8]) -> Result<()> {
+pub(crate) fn write_verbatim(output: &mut impl Write, stream: &Stream, sample: u64, block: u16, pcm: &[u8]) -> Result<()> {
     let width = usize::from(stream.depth / 8);
     let expected = usize::from(block).checked_mul(usize::from(stream.channels))
         .and_then(|n| n.checked_mul(width)).ok_or_else(|| invalid("PCM length overflow"))?;
@@ -432,8 +432,8 @@ const fn crc_table() -> [u16; 256] {
     table
 }
 const CRC16: [u16; 256] = crc_table();
-pub(super) fn crc16(bytes: &[u8]) -> u16 { crc16_extend(0, bytes) }
-fn crc16_extend(mut crc: u16, bytes: &[u8]) -> u16 {
+pub(crate) fn crc16(bytes: &[u8]) -> u16 { crc16_extend(0, bytes) }
+pub(crate) fn crc16_extend(mut crc: u16, bytes: &[u8]) -> u16 {
     for byte in bytes { crc = (crc << 8) ^ CRC16[usize::from((crc >> 8) as u8 ^ byte)]; }
     crc
 }

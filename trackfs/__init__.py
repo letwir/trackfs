@@ -11,12 +11,12 @@ from __future__ import print_function, absolute_import, division
 
 def main(foreground=True, allow_other=True):
     import os
+    import subprocess
     import sys
     import argparse
 
-    from fuse import FUSE
     from . import fusepath
-    from .fuseops import TrackFSOps
+    from . import sizeindex
 
     import logging
     log = logging.getLogger(__name__)
@@ -76,6 +76,14 @@ def main(foreground=True, allow_other=True):
         help='Opt-in deterministic FLAC frame reuse (independent of --index-db)'
     )
     parser.add_argument(
+        '--backend', choices=('auto', 'rust', 'python'), default='auto',
+        help=(
+            'FUSE backend to use: "auto" (default) uses the native Rust helper on Linux '
+            'when trackfs-plan is available, else Python; "rust" requires trackfs-plan; '
+            '"python" forces the legacy Python FUSE backend'
+        )
+    )
+    parser.add_argument(
         'root',
         help='The root of the directory tree to be mapped'
     )
@@ -103,11 +111,50 @@ If you are absolutely sure that that's what you want, use the option "--root-all
         exit(1)
 
     if args.index_db is not None:
-        from .sizeindex import validate_index_path
         try:
-            args.index_db = validate_index_path(args.index_db, args.root, args.mount)
+            args.index_db = sizeindex.validate_index_path(args.index_db, args.root, args.mount)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+
+    backend = args.backend
+    helper = None
+    if backend == 'auto':
+        if sys.platform.startswith('linux'):
+            helper = sizeindex.resolve_helper()
+            backend = 'rust' if helper is not None else 'python'
+        else:
+            backend = 'python'
+    elif backend == 'rust':
+        helper = sizeindex.resolve_helper()
+        if helper is None:
+            parser.error('--backend rust requires trackfs-plan to be installed and executable')
+
+    if backend == 'rust':
+        cmd = [
+            helper, 'mount',
+            '-s', args.separator,
+            '-e', args.extension,
+            '-i', args.ignore,
+            '-t', str(args.title_length),
+        ]
+        if args.keep:
+            cmd.append('-k')
+        if args.rootok:
+            cmd.append('--root-allowed')
+        if args.verbose:
+            cmd.append('-v')
+        if args.debug:
+            cmd.append('-d')
+        if args.index_db is not None:
+            cmd.extend(['--index-db', args.index_db])
+        if args.reuse_frames:
+            cmd.append('--reuse-frames')
+        cmd.extend([args.root, args.mount])
+        result = subprocess.run(cmd)
+        sys.exit(result.returncode)
+
+    from fuse import FUSE
+    from .fuseops import TrackFSOps
 
     trackfs = TrackFSOps(
         args.root,

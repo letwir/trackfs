@@ -3,7 +3,7 @@ use super::{invalid, Result};
 
 /// Decode a CRC16-verified FLAC frame and pack `[skip..skip + count]` as
 /// interleaved signed little-endian PCM matching `format::write_verbatim`.
-pub(super) fn decode_slice(
+pub(crate) fn decode_slice(
     frame: &Frame,
     stream: &Stream,
     skip: usize,

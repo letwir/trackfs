@@ -17,21 +17,21 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[path = "splice/decode.rs"]
-mod decode;
+pub(crate) mod decode;
 #[path = "splice/format.rs"]
-mod format;
+pub(crate) mod format;
 use format::{Frame, Stream};
 
-type Result<T> = std::result::Result<T, Failure>;
+pub(crate) type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     Unsupported,
     Invalid(String),
 }
-fn invalid(message: impl Into<String>) -> Failure {
+pub(crate) fn invalid(message: impl Into<String>) -> Failure {
     Failure::Invalid(message.into())
 }
-fn io(error: std::io::Error) -> Failure {
+pub(crate) fn io(error: std::io::Error) -> Failure {
     invalid(format!("FLAC I/O: {error}"))
 }
 
@@ -139,7 +139,7 @@ fn splice_inner(source: &Path, start: u64, end: u64, output: &mut impl Write) ->
     Ok(())
 }
 
-fn locate(reader: &mut BufReader<File>, stream: &Stream, target: u64) -> Result<Frame> {
+pub(crate) fn locate(reader: &mut BufReader<File>, stream: &Stream, target: u64) -> Result<Frame> {
     if let Some((sample, offset)) = stream.seekpoint {
         if target - sample <= u64::from(stream.block) * 64 {
             reader.seek(SeekFrom::Start(offset)).map_err(io)?;

@@ -32,16 +32,26 @@ class FuseSmokeTests(unittest.TestCase):
     def test_read_flac_tracks_without_artist_or_composer(self):
         self.check_tracks(".flac")
 
+    def test_read_flac_tracks_python_backend(self):
+        self.check_tracks(".flac", backend="python")
+
     def test_read_wave_tracks_without_artist_or_composer(self):
         self.check_tracks(".wav")
 
     def test_read_tracks_and_links_through_symlinked_source_root(self):
         self.check_tracks(".flac", symlink_root=True)
 
-    def check_tracks(self, extension, symlink_root=False):
+    def check_tracks(self, extension, symlink_root=False, backend=None):
         unmount = shutil.which("fusermount") or shutil.which("fusermount3")
         if unmount is None or shutil.which("flac") is None:
             self.skipTest("requires fusermount and FLAC 1.5.0")
+        effective_backend = backend
+        if effective_backend is None:
+            effective_backend = (
+                "rust"
+                if sys.platform.startswith("linux") and sizeindex.resolve_helper() is not None
+                else "python"
+            )
         with tempfile.TemporaryDirectory(prefix='trackfs smoke "quoted"; ') as directory:
             root = Path(directory)
             source = root / "music"
@@ -73,9 +83,13 @@ class FuseSmokeTests(unittest.TestCase):
                 (source / "nested" / "absolute-link").symlink_to(source / "notes.txt")
                 (source / "directory-link").symlink_to(source / "nested", target_is_directory=True)
             log = root / "trackfs.log"
+            cmd = [sys.executable, "-m", "trackfs", "--root-allowed"]
+            if backend is not None:
+                cmd.extend(["--backend", backend])
+            cmd.extend([str(mapped_source), str(mount)])
             with log.open("w") as output:
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "trackfs", "--root-allowed", str(mapped_source), str(mount)],
+                    cmd,
                     stdout=output,
                     stderr=subprocess.STDOUT,
                     env=dict(os.environ, TMPDIR=str(root)),
@@ -118,8 +132,11 @@ class FuseSmokeTests(unittest.TestCase):
                         self.assertEqual((source / "notes.txt").read_bytes(), b"notes")
                     # Decoder/encoder scratch files must not survive extraction.
                     cached = list(root.glob("tmp*"))
-                    self.assertEqual(len(cached), 2)
-                    self.assertTrue(all(path.read_bytes().startswith(b"fLaC") for path in cached))
+                    if extension == ".flac" and effective_backend == "rust":
+                        self.assertEqual(cached, [])
+                    else:
+                        self.assertEqual(len(cached), 2)
+                        self.assertTrue(all(path.read_bytes().startswith(b"fLaC") for path in cached))
                 finally:
                     watchdog.cancel()
                     if os.path.ismount(mount):
@@ -137,6 +154,7 @@ class FuseSmokeTests(unittest.TestCase):
         helper = sizeindex.resolve_helper()
         if unmount is None or shutil.which("flac") is None or helper is None:
             self.skipTest("requires fusermount/fusermount3, flac, and trackfs-plan")
+        effective_backend = "rust" if sys.platform.startswith("linux") else "python"
 
         def tiny_png():
             def chunk(name, data):
@@ -306,7 +324,11 @@ class FuseSmokeTests(unittest.TestCase):
                 self.assertIsNotNone(metadata, "live album.cue edit did not refresh mounted track")
                 subprocess.run(["flac", "--silent", "--test", str(refreshed_file)], check=True, timeout=15)
                 self.assertEqual([p.data for p in metadata.pictures], [picture.data])
-                self.assertGreaterEqual(len(list(warm_tmp.glob("tmp*"))), 1)
+                warm_cached = list(warm_tmp.glob("tmp*"))
+                if effective_backend == "rust":
+                    self.assertEqual(warm_cached, [])
+                else:
+                    self.assertGreaterEqual(len(warm_cached), 1)
                 refreshed_sizes[target] = refreshed_size
 
             with_mount(warm_tmp, root / "warm.log", warm_check)
