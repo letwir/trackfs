@@ -147,6 +147,42 @@ def init(ignore):
     AlbumInfo.IGNORE_TAGS_REX = re.compile(ignore)
 
 
+def freshness_signature(path):
+    """Include every candidate, even absent ones and lower-priority sidecars.
+
+    Directory mtimes alone miss in-place sidecar edits; stat each candidate
+    rather than introducing a time window with stale metadata.
+    """
+    path = os.path.normcase(os.path.abspath(os.fspath(path)))
+    stem = os.path.splitext(path)[0]
+    candidates = [path]
+    candidates.extend(base + ext for base in (path, stem)
+                      for ext in AlbumInfo.CUE_FILE_EXTS)
+    candidates.extend((stem + '.jpg', os.path.join(os.path.dirname(path), 'folder.jpg')))
+    result = []
+    for candidate in dict.fromkeys(candidates):
+        try:
+            info = os.stat(candidate)
+        except FileNotFoundError:
+            if candidate == path:
+                raise
+            result.append((candidate, None))
+        else:
+            result.append((candidate, (info.st_size, info.st_dev, info.st_ino,
+                                       info.st_mtime_ns, info.st_ctime_ns)))
+    return tuple(result)
+
+
 @lru_cache(maxsize=5)
-def get(path) -> AlbumInfo:
+def _get(path, signature) -> AlbumInfo:
     return AlbumInfo(path)
+
+
+def get(path) -> AlbumInfo:
+    path = os.path.normcase(os.path.abspath(os.fspath(path)))
+    return _get(path, freshness_signature(path))
+
+
+# Preserve the public LRU maintenance hooks used by callers and tests.
+get.cache_clear = _get.cache_clear
+get.cache_info = _get.cache_info

@@ -133,7 +133,7 @@ class CacheLifecycleTests(unittest.TestCase):
         track = Track(1, "A", start=Time(0, 0, 0), end=Time(0, 1, 0))
         album.track.return_value = track
         album.tracks.return_value = [track]
-        album.meta = SimpleNamespace(info=SimpleNamespace(sample_rate=44100, total_samples=44100), pictures=[])
+        album.meta = SimpleNamespace(info=SimpleNamespace(sample_rate=44100, channels=2, bits_per_sample=16, total_samples=44100), pictures=[])
         album.track_tags.return_value = tags
         return album
 
@@ -181,7 +181,7 @@ class CacheLifecycleTests(unittest.TestCase):
         temporary = Path(self.directory.name) / "output 'quoted'.flac"
         temporary.touch()
         encoded = create_autospec(FLAC, instance=True)
-        encoded.info = SimpleNamespace(total_samples=44100)
+        encoded.info = SimpleNamespace(total_samples=44100, sample_rate=44100, channels=2, bits_per_sample=16)
         with patch.object(self.manager, "_new_temp_filename", return_value=str(temporary)) as new_temp, \
                 patch.object(self.manager, "_find_album_art", return_value=None), \
                 patch.object(self.manager, "_add") as publish, \

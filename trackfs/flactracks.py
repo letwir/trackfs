@@ -9,6 +9,8 @@
 
 # Keep typing aliases compatible with the supported Python 3.8 runtime.
 # ruff: noqa: UP006, UP007, UP035, UP045
+import errno
+import hashlib
 import logging
 import os
 import shlex
@@ -17,15 +19,16 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from math import trunc
-from subprocess import DEVNULL, PIPE, Popen, run
+from subprocess import DEVNULL, PIPE, Popen, SubprocessError, run
 from tempfile import mkstemp
 from threading import Condition, RLock, Thread
 from typing import Dict, Optional, Tuple, Union
 
 import psutil
+import mutagen
 from mutagen.flac import FLAC
 
-from . import albuminfo
+from . import albuminfo, sizeindex
 from .cuesheet import Track
 from .fusepath import FusePath
 
@@ -46,6 +49,8 @@ class TrackInfo:
     last_accessed: float = field(default_factory=time.time)
     duration: float = 0.0
     size_bytes: int = 0
+    generation: Optional[str] = None
+    source_fp: Optional[FusePath] = None
 
 
 class TrackManager:
@@ -69,7 +74,28 @@ class TrackManager:
     # remaining track time is based on percentage of file-size
     DEFAULT_PRELOAD_LEAD_TIME = DEFAULT_TEMP_FILE_TTL // 2
 
-    def __init__(self) -> None:
+    def __init__(self, index_db=None, reuse_frames=False) -> None:
+        self.reuse_frames = reuse_frames
+        self._freshness_enabled = index_db is not None or reuse_frames
+        self._pending_generations = {}
+        self.size_index = None
+        self.helper = None
+        self._versions = None
+        if self._freshness_enabled:
+            self.helper = sizeindex.resolve_helper()
+            if self.helper is None:
+                if reuse_frames:
+                    raise FlacSplitException('--reuse-frames requires trackfs-plan')
+                log.warning('trackfs-plan unavailable; size index disabled, using exact generation')
+            else:
+                try:
+                    self._versions = (mutagen.version_string,
+                                      sizeindex.command_version('flac'),
+                                      sizeindex.command_version(self.helper))
+                except (OSError, ValueError, UnicodeError, SubprocessError):
+                    log.exception('cannot identify encoder/helper versions; persistent size index disabled')
+                if index_db is not None and self._versions is not None:
+                    self.size_index = sizeindex.SizeIndex(index_db, self.helper)
         self.rwlock: RLock = RLock()
         self.track_ready = Condition(self.rwlock)
         self.registry: Dict[FilePath, Optional[TrackInfo]] = {}
@@ -83,18 +109,48 @@ class TrackManager:
         self.cache_max_bytes = self.DEFAULT_CACHE_MAX_BYTES
         self._cleanup_thread = None
 
+    def _publish_track(
+        self,
+        key: FilePath,
+        track_file: FilePath,
+        duration: float,
+        size: int,
+        generation: Optional[str],
+        fp: Optional[FusePath],
+    ) -> None:
+        self.registry[key] = TrackInfo(
+            track_file, duration=duration, size_bytes=size,
+            generation=generation, source_fp=fp,
+        )
+        self._cleanup_cache()
+        self._pending_generations.pop(key, None)
+        self.track_ready.notify_all()
+        if self._cleanup_thread is None:
+            self._cleanup_thread = Thread(target=self._cleanup, name="track-cache", daemon=True)
+            self._cleanup_thread.start()
+
     def _add(self, key: FilePath, track_file: FilePath, duration: float = 0.0) -> None:
         try:
             size = os.stat(track_file).st_size
         except OSError as exc:
             raise FlacSplitException(f'cannot cache generated track "{key}"') from exc
         with self.rwlock:
-            self.registry[key] = TrackInfo(track_file, duration=duration, size_bytes=size)
-            self._cleanup_cache()
-            self.track_ready.notify_all()
-            if self._cleanup_thread is None:
-                self._cleanup_thread = Thread(target=self._cleanup, name="track-cache", daemon=True)
-                self._cleanup_thread.start()
+            pending = self._pending_generations.get(key)
+            fp, generation = pending if pending is not None else (None, None)
+            if fp is not None and self._generation(fp) != generation:
+                raise BlockingIOError(errno.EAGAIN, 'source or sidecar changed during extraction')
+            size_index = self.size_index
+            if size_index is None or generation is None:
+                self._publish_track(key, track_file, duration, size, generation, fp)
+                return
+        size_index.put(self._index_key(key), generation, size)
+        with self.rwlock:
+            # A helper write can take time; never publish audio from an
+            # obsolete snapshot, even if an obsolete DB row was inserted.
+            if (self._pending_generations.get(key) != (fp, generation)
+                    or (fp is not None and self._generation(fp) != generation)):
+                raise BlockingIOError(errno.EAGAIN, 'source changed during size publication')
+            self._publish_track(key, track_file, duration, size, generation, fp)
 
     def _cleanup_cache(self) -> None:
         """Expire idle files and enforce the byte budget, never evicting a user.
@@ -111,7 +167,14 @@ class TrackManager:
                           key=lambda item: item[1].last_accessed)
             for key, info in idle:
                 expired = now - info.last_accessed > max(self.temp_file_ttl, 2 * info.duration)
-                if not expired and total <= self.cache_max_bytes:
+                stale = False
+                if info.source_fp is not None:
+                    try:
+                        stale = self._generation(info.source_fp) != info.generation
+                    except OSError:
+                        log.exception('cannot check cached source freshness; evicting idle output')
+                        stale = True
+                if not expired and not stale and total <= self.cache_max_bytes:
                     continue
                 # Keep deletion atomic with reference acquisition. Remove the
                 # registry entry only after unlink succeeds, so errors can retry.
@@ -181,6 +244,35 @@ class TrackManager:
             self.track_ready.notify_all()
 
     @staticmethod
+    def _index_key(path):
+        return hashlib.sha256(os.fsencode(sizeindex.canonical_path(path))).hexdigest()
+
+    def _generation(self, fp):
+        if not self._freshness_enabled:
+            return None
+        ignore = albuminfo.AlbumInfo.IGNORE_TAGS_REX
+        return sizeindex.digest({
+            'schema': 'trackfs-exact-v2',
+            'source': sizeindex.canonical_path(fp.source),
+            'track': fp.num,
+            'signature': albuminfo.freshness_signature(fp.source),
+            'ignore': (ignore.pattern, ignore.flags),
+            'versions': self._versions,
+            'mode': 'reuse-frames-or-exact' if self.reuse_frames else 'exact',
+            'encoder': ('flac-level0', cpu_cores),
+        })
+
+    def _check_cached_generation(self, path, generation):
+        """Old active handles survive, but no new access may reuse their bytes."""
+        info = self.get(path)
+        if info is None or info.generation == generation:
+            return
+        if info.ref_count > 0:
+            raise BlockingIOError(errno.EAGAIN, 'stale track still has active handles')
+        self._remove_temp_file(info.temp_file_path)
+        del self[path]
+
+    @staticmethod
     def _tag_as_flac_arg(tag_name, tag_value):
         # for whatever weird reason quote has a problem with some values if
         # not casted into str before
@@ -239,20 +331,37 @@ class TrackManager:
             pictures = album_info.meta.pictures
             local_art = self._find_album_art(fp) if not pictures else None
             picture_args = [f'--picture={local_art}'] if local_art else []
-            # Do not use -F (decode through errors): damaged input must fail.
-            decode_cmd = ['flac', '-dsc', f'--skip={start}', f'--until={end}', fp.source]
-            encode_cmd = ['flac', '-sf0j', cpu_cores, *picture_args, '-o', track_file, '-']
-            log.debug(f'extracting track with commands: {decode_cmd!r} | {encode_cmd!r}')
-            with Popen(decode_cmd, stdout=PIPE, stderr=DEVNULL) as decoder:
-                assert decoder.stdout is not None
+            reused = False
+            # External art needs the existing encoder import path; a raw splice
+            # deliberately has no artwork decoder or format guessing.
+            if self.reuse_frames and local_art is None:
                 try:
-                    encoded = run(encode_cmd, stdin=decoder.stdout, stdout=None, stderr=DEVNULL)
-                finally:
-                    # Closing our copy also prevents a blocked decoder if encoding fails.
-                    decoder.stdout.close()
-                decode_rc = decoder.wait()
-            if encoded.returncode != 0 or decode_rc != 0:
-                raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+                    with open(track_file, 'wb') as destination:
+                        result = run([self.helper, 'splice', fp.source, str(start), str(end)],
+                                     stdout=destination, stderr=PIPE, timeout=120)
+                except (OSError, SubprocessError) as exc:
+                    raise FlacSplitException('frame splice failed or timed out') from exc
+                if result.returncode == 0:
+                    reused = True
+                elif result.returncode != 3:
+                    raise FlacSplitException(f'frame splice failed with exit {result.returncode}')
+                else:
+                    log.info('frame splice unsupported; using exact decode/encode')
+            if not reused:
+                # Do not use -F (decode through errors): damaged input must fail.
+                decode_cmd = ['flac', '-dsc', f'--skip={start}', f'--until={end}', fp.source]
+                encode_cmd = ['flac', '-sf0j', cpu_cores, *picture_args, '-o', track_file, '-']
+                log.debug(f'extracting track with commands: {decode_cmd!r} | {encode_cmd!r}')
+                with Popen(decode_cmd, stdout=PIPE, stderr=DEVNULL) as decoder:
+                    assert decoder.stdout is not None
+                    try:
+                        encoded = run(encode_cmd, stdin=decoder.stdout, stdout=None, stderr=DEVNULL)
+                    finally:
+                        # Closing our copy also prevents a blocked decoder if encoding fails.
+                        decoder.stdout.close()
+                    decode_rc = decoder.wait()
+                if encoded.returncode != 0 or decode_rc != 0:
+                    raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
             # Vorbis comments are not command-line strings: preserve duplicate
             # values, newlines, whitespace and Unicode verbatim with mutagen.
             output = FLAC(track_file)
@@ -260,11 +369,16 @@ class TrackManager:
                 raise FlacSplitException(
                     f'wrong sample count for track #{fp.num} from file "{fp.source}": '
                     f'expected {end - start}, got {output.info.total_samples}')
+            for attribute in ('sample_rate', 'channels', 'bits_per_sample'):
+                if getattr(output.info, attribute) != getattr(source_info, attribute):
+                    raise FlacSplitException(f'wrong {attribute} in generated track #{fp.num}')
             output.clear()
             for name, values in album_info.track_tags(fp.num).items():
                 output[name] = [str(value) for value in values]
-            for picture in pictures:
-                output.add_picture(picture)
+            if pictures:
+                output.clear_pictures()
+                for picture in pictures:
+                    output.add_picture(picture)
             output.save()
             self._add(path, track_file, (end - start) / source_info.sample_rate)
             return track_file
@@ -299,6 +413,14 @@ class TrackManager:
             log.debug(f'extracting track with command: {flac_cmd!r}')
             if run(flac_cmd, stdout=None, stderr=DEVNULL).returncode != 0:
                 raise FlacSplitException(f'failed to extract track #{fp.num} from file "{fp.source}"')
+            if self._freshness_enabled:
+                output = FLAC(track_file)
+                expected = trunc(track.duration.seconds() * params.framerate)
+                if (output.info.total_samples != expected
+                        or output.info.sample_rate != params.framerate
+                        or output.info.channels != params.nchannels
+                        or output.info.bits_per_sample != params.sampwidth * 8):
+                    raise FlacSplitException('invalid generated WAVE track format or sample count')
             self._add(path, track_file, track.duration.seconds())
             return track_file
         except Exception:
@@ -313,8 +435,12 @@ class TrackManager:
         assert fp.is_track
         with self.track_ready:
             while True:
+                generation = self._generation(fp)
+                self._check_cached_generation(path, generation)
                 if self._is_unregistered(path):
                     self._announce(path)
+                    if self._freshness_enabled:
+                        self._pending_generations[path] = (fp, generation)
                     break
                 if self._is_registered(path):
                     # Acquire the reference before cleanup can expire the file.
@@ -336,6 +462,7 @@ class TrackManager:
         except Exception:
             with self.rwlock:
                 if self._is_announced(path):
+                    self._pending_generations.pop(path, None)
                     del self[path]
             raise
 
@@ -382,6 +509,8 @@ class TrackManager:
             info = self.get(path)
             # A queued check may run after the FUSE handle has been closed.
             if info is None or info.ref_count <= 0:
+                return
+            if info.source_fp is not None and self._generation(fp) != info.generation:
                 return
             file_size = os.stat(info.temp_file_path).st_size
         if track is None or file_size <= 0:
@@ -454,6 +583,16 @@ class TrackManager:
         # Retain the method name for compatibility, but never estimate st_size:
         # a size smaller than the real FLAC makes the kernel truncate reads.
         # Hold a temporary reference while statting so TTL cleanup cannot race.
+        size_index = self.size_index
+        if size_index is not None:
+            with self.rwlock:
+                generation = self._generation(fp)
+                self._check_cached_generation(path, generation)
+            size = size_index.get(self._index_key(path), generation)
+            if size is not None:
+                if self._generation(fp) != generation:
+                    raise BlockingIOError(errno.EAGAIN, 'source changed during size lookup')
+                return size
         track_file = self.prepare_track(path, fp)
         try:
             return os.stat(track_file).st_size

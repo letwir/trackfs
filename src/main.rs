@@ -1,5 +1,10 @@
+mod index;
+mod splice;
+
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 const HELP: &str = "Usage: trackfs-plan RATE TOTAL_SAMPLES START_FRAME...\n\
@@ -8,7 +13,17 @@ All values must be unsigned decimal u64 integers; RATE and TOTAL_SAMPLES must be
 Starts must increase strictly in both frames and samples and be below TOTAL_SAMPLES.\n\
 Sample starts are floor(START_FRAME * RATE / 75).\n\
 Output: START<TAB>END per track, END exclusive; last END is TOTAL_SAMPLES.\n\
-Options: --help, -h; --version, -V\n";
+Options: --help, -h; --version, -V\n\
+\n\
+trackfs-plan index-init DB\n\
+  Initialize a private trusted local SQLite WAL measured-size index (no audio).\n\
+trackfs-plan index-put DB KEY GENERATION SIZE\n\
+  Atomically store a positive measured byte size; KEY and GENERATION are 64 lowercase SHA-256 hex characters.\n\
+  SIZE must fit a positive SQLite signed 64-bit integer. DB must be outside the media root.\n\
+  Use a trusted private directory (on Windows, restrict its inherited ACL).\n\
+trackfs-plan splice SOURCE START END\n\
+  Write raw FLAC for the exclusive sample range [START, END) to stdout.\n\
+  Exit: 0 success, 3 unsupported (caller may fall back), 1 operational failure.\n";
 
 fn decimal(value: &str, name: &str) -> Result<u64, String> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -88,20 +103,94 @@ fn run(args: &[String], stdout: &mut impl Write) -> Result<(), String> {
         .map_err(|error| format!("cannot write stdout: {error}"))
 }
 
+#[derive(Debug)]
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+impl CliError {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+        }
+    }
+
+    fn operation(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+        }
+    }
+}
+
+fn text<'a>(argument: &'a OsStr, name: &str) -> Result<&'a str, CliError> {
+    argument
+        .to_str()
+        .ok_or_else(|| CliError::usage(format!("{name} must be UTF-8")))
+}
+
+fn dispatch(args: &[OsString], stdout: &mut impl Write) -> Result<u8, CliError> {
+    match args.first().and_then(|argument| argument.to_str()) {
+        Some("index-init") => {
+            if args.len() != 2 {
+                return Err(CliError::usage("expected index-init DB (see --help)"));
+            }
+            index::init(Path::new(&args[1])).map_err(CliError::operation)?;
+        }
+        Some("index-put") => {
+            if args.len() != 5 {
+                return Err(CliError::usage(
+                    "expected index-put DB KEY GENERATION SIZE (see --help)",
+                ));
+            }
+            let key = text(&args[2], "KEY")?;
+            let generation = text(&args[3], "GENERATION")?;
+            let size = decimal(text(&args[4], "SIZE")?, "SIZE").map_err(CliError::usage)?;
+            index::put(Path::new(&args[1]), key, generation, size).map_err(CliError::operation)?;
+        }
+        Some("splice") => {
+            if args.len() != 4 {
+                return Err(CliError::usage(
+                    "expected splice SOURCE START END (see --help)",
+                ));
+            }
+            let start = decimal(text(&args[2], "START")?, "START").map_err(CliError::usage)?;
+            let end = decimal(text(&args[3], "END")?, "END").map_err(CliError::usage)?;
+            return match splice::splice(Path::new(&args[1]), start, end, stdout)
+                .map_err(CliError::operation)?
+            {
+                true => {
+                    stdout.flush().map_err(|error| {
+                        CliError::operation(format!("cannot flush stdout: {error}"))
+                    })?;
+                    Ok(0)
+                }
+                false => Ok(3),
+            };
+        }
+        _ => {
+            let args = args
+                .iter()
+                .map(|argument| text(argument, "arguments").map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            run(&args, stdout).map_err(CliError::usage)?;
+            stdout
+                .flush()
+                .map_err(|error| CliError::usage(format!("cannot flush stdout: {error}")))?;
+        }
+    }
+    Ok(0)
+}
+
 fn main() -> ExitCode {
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
-        .collect::<Result<Vec<_>, _>>();
-    let result = match args {
-        Ok(args) => run(&args, &mut io::stdout().lock()),
-        Err(error) => Err(error.into()),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match dispatch(&args, &mut io::stdout().lock()) {
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("trackfs-plan: {error}");
-            ExitCode::from(2)
+            eprintln!("trackfs-plan: {}", error.message);
+            ExitCode::from(error.code)
         }
     }
 }
@@ -212,6 +301,239 @@ mod tests {
                 format!("trackfs-plan {}\n", env!("CARGO_PKG_VERSION"))
             );
         }
+    }
+
+    #[test]
+    fn command_dispatch_preserves_planner_help_and_usage_errors() {
+        let mut stdout = Vec::new();
+        let planner = ["75", "100", "0"].map(OsString::from);
+        assert_eq!(dispatch(&planner, &mut stdout).unwrap(), 0);
+        assert_eq!(stdout, b"0\t100\n");
+        stdout.clear();
+        assert_eq!(
+            dispatch(&[OsString::from("--help")], &mut stdout).unwrap(),
+            0
+        );
+        let help = String::from_utf8(stdout).unwrap();
+        for command in [
+            "index-init DB",
+            "index-put DB KEY GENERATION SIZE",
+            "splice SOURCE START END",
+        ] {
+            assert!(help.contains(command));
+        }
+        for values in [
+            vec!["index-init"],
+            vec!["index-init", "db", "extra"],
+            vec!["index-put", "db", "key"],
+            vec!["splice", "source", "0"],
+            vec!["splice", "source", "-1", "2"],
+            vec!["splice", "source", "0", "bad"],
+        ] {
+            let mut stdout = Vec::new();
+            let arguments = values.iter().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(dispatch(&arguments, &mut stdout).unwrap_err().code, 2);
+            assert!(stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn index_dispatch_has_no_stdout_and_round_trips_os_paths() {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).expect("remove CLI test directory");
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "trackfs-index-cli-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let name = OsString::from("measured 非ASCII.sqlite");
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = name.into_vec();
+            bytes.push(0xff);
+            OsString::from_vec(bytes)
+        };
+        let path = directory.0.join(name).into_os_string();
+        let mut stdout = Vec::new();
+        assert_eq!(
+            dispatch(&["index-init".into(), path.clone()], &mut stdout).unwrap(),
+            0
+        );
+        let key = "a".repeat(64);
+        let generation = "b".repeat(64);
+        let mut arguments = vec![
+            "index-put".into(),
+            path.clone(),
+            key.into(),
+            generation.into(),
+            "42".into(),
+        ];
+        assert_eq!(dispatch(&arguments, &mut stdout).unwrap(), 0);
+        assert_eq!(
+            dispatch(&["index-init".into(), path.clone()], &mut stdout).unwrap(),
+            0
+        );
+        arguments[4] = "0".into();
+        assert_eq!(dispatch(&arguments, &mut stdout).unwrap_err().code, 1);
+        assert!(stdout.is_empty());
+        let connection = rusqlite::Connection::open(Path::new(&path)).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT size FROM track_sizes", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn splice_dispatch_exit_codes_zero_three_and_one() {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).expect("remove splice CLI test directory");
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "trackfs-splice-cli-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+
+        let raw = directory.0.join("sample.raw");
+        let flac_path = directory.0.join("sample.flac");
+        let pcm = vec![0u8; 4096 * 2 * 2]; // 8192 samples, 16-bit mono
+        std::fs::write(&raw, &pcm).unwrap();
+        let encoded = std::process::Command::new("flac")
+            .args([
+                "--silent",
+                "--force",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--blocksize=4096",
+                "--channels=1",
+                "--bps=16",
+                "--sample-rate=44100",
+                "--no-seektable",
+                "-0",
+            ])
+            .arg("-o")
+            .arg(&flac_path)
+            .arg(&raw)
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "encode CLI splice fixture: {}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+
+        // Exit 0: valid splice writes FLAC to stdout.
+        let mut stdout = Vec::new();
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    flac_path.clone().into_os_string(),
+                    "0".into(),
+                    "4096".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(stdout.starts_with(b"fLaC"));
+
+        // Exit 3: unsupported cut (<16 samples) and non-FLAC magic request fallback.
+        stdout.clear();
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    flac_path.clone().into_os_string(),
+                    "0".into(),
+                    "10".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap(),
+            3
+        );
+        let non_flac = directory.0.join("not-flac.bin");
+        std::fs::write(&non_flac, b"RIFF\0\0\0\0WAVE").unwrap();
+        stdout.clear();
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    non_flac.into_os_string(),
+                    "0".into(),
+                    "100".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap(),
+            3
+        );
+
+        // Exit 1: operational failure (empty/reversed range, corrupt FLAC, missing file).
+        stdout.clear();
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    flac_path.into_os_string(),
+                    "100".into(),
+                    "100".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap_err()
+            .code,
+            1
+        );
+        let corrupt = directory.0.join("corrupt.flac");
+        std::fs::write(&corrupt, b"fLaC\x80\x00\x00\x22bad").unwrap();
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    corrupt.into_os_string(),
+                    "0".into(),
+                    "100".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap_err()
+            .code,
+            1
+        );
+        let missing = directory.0.join("missing.flac");
+        assert_eq!(
+            dispatch(
+                &[
+                    "splice".into(),
+                    missing.into_os_string(),
+                    "0".into(),
+                    "100".into(),
+                ],
+                &mut stdout,
+            )
+            .unwrap_err()
+            .code,
+            1
+        );
     }
 
     #[test]

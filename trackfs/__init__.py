@@ -68,6 +68,14 @@ def main(foreground=True, allow_other=True):
         help='Activate debug-level logging'
     )
     parser.add_argument(
+        '--index-db', metavar='DB', default=None,
+        help='Opt-in exact-size index in a trusted local private directory outside source and mount'
+    )
+    parser.add_argument(
+        '--reuse-frames', action='store_true',
+        help='Opt-in deterministic FLAC frame reuse (independent of --index-db)'
+    )
+    parser.add_argument(
         'root',
         help='The root of the directory tree to be mapped'
     )
@@ -94,13 +102,25 @@ If you are absolutely sure that that's what you want, use the option "--root-all
         )
         exit(1)
 
+    if args.index_db is not None:
+        from .sizeindex import validate_index_path
+        try:
+            args.index_db = validate_index_path(args.index_db, args.root, args.mount)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+
     trackfs = TrackFSOps(
         args.root,
         keep_album=args.keep, separator=args.separator, album_extension=args.extension,
-        title_length=int(args.title_length), tags_ignored=args.ignore
+        title_length=int(args.title_length), tags_ignored=args.ignore,
+        index_db=args.index_db, reuse_frames=args.reuse_frames
     )
 
-    fuse = FUSE(trackfs, args.mount, foreground=foreground, allow_other=allow_other)
+    fuse_kwargs = {'foreground': foreground, 'allow_other': allow_other}
+    if args.index_db is not None or args.reuse_frames:
+        fuse_kwargs['attr_timeout'] = 0
+
+    fuse = FUSE(trackfs, args.mount, **fuse_kwargs)
 
 
 if __name__ == '__main__':

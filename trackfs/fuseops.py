@@ -16,22 +16,33 @@ import errno
 import os
 from dataclasses import dataclass, field
 from threading import RLock
+from typing import Dict, Optional
 
 from fuse import Operations, FuseOSError
 
 from . import fusepath
 from . import albuminfo
-from .flactracks import TrackManager
+from .flactracks import FlacSplitException, TrackManager
 
 import logging
 
 log = logging.getLogger(__name__)
+
+_STAT_KEYS = (
+    'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
+    'st_nlink', 'st_size', 'st_uid',
+)
+_SOURCE_STAT_KEYS = (
+    'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
+    'st_nlink', 'st_uid',
+)
 
 
 @dataclass
 class OpenFileInfo:
     position: int = 0
     lock: RLock = field(default_factory=RLock)
+    source_stat: Optional[Dict[str, object]] = None
 
 
 class TrackFSOps(Operations):
@@ -42,12 +53,18 @@ class TrackFSOps(Operations):
                  separator=fusepath.DEFAULT_TRACK_SEPARATOR,
                  album_extension=fusepath.DEFAULT_ALBUM_EXTENSION,
                  title_length=fusepath.DEFAULT_MAX_TITLE_LEN,
-                 tags_ignored=albuminfo.DEFAULT_IGNORE_TAGS_REX
+                 tags_ignored=albuminfo.DEFAULT_IGNORE_TAGS_REX,
+                 index_db=None,
+                 reuse_frames=False
                  ):
         self.root = os.path.abspath(root)
         self.keep_flac = keep_album
-        self.tracks = TrackManager()
+        if index_db is not None:
+            from .sizeindex import validate_index_path
+            index_db = validate_index_path(index_db, self.root)
+        self.tracks = TrackManager(index_db=index_db, reuse_frames=reuse_frames)
         self._open_files = {}
+        self._open_files_lock = RLock()
         self._fusepath_factory = fusepath.Factory(
             track_separator=separator,
             max_title_len=title_length,
@@ -64,25 +81,52 @@ class TrackFSOps(Operations):
     def _fusepath(self, path):
         return self._fusepath_factory.from_vpath(path)
 
-    def getattr(self, path, fh=None):
-        log.info(f"getattr for ({path}) [{fh}]")
-        fp = self._fusepath(path)
-        log.debug(fp)
-        source = fp.source
+    def _stat_source(self, source):
         # The mounted root must be a directory, even when its source is a link.
         # Preserve ordinary directory symlinks below it for normal readlink behavior.
         if os.path.abspath(source) == self.root:
-            st = os.stat(source)
-        else:
-            st = os.lstat(source)
-        result = dict((key, getattr(st, key)) for key in (
-            'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
-            'st_nlink', 'st_size', 'st_uid'))
+            return os.stat(source)
+        return os.lstat(source)
+
+    def _snapshot_source_stat(self, source):
+        st = self._stat_source(source)
+        result = {key: getattr(st, key) for key in _SOURCE_STAT_KEYS}
+        # This is a workaround for a bug in FUSE that causes
+        # the file to be reported as non-existent if the link count is 0.
+        if result['st_nlink'] == 0:
+            result['st_nlink'] = 1
+        return result
+
+    def getattr(self, path, fh=None):
+        log.info(f"getattr for ({path}) [{fh}]")
+        if fh is not None:
+            with self._open_files_lock:
+                open_file_info = self._open_files.get(fh)
+                if open_file_info is not None:
+                    try:
+                        # Existing handles retain their old inode after source replacement.
+                        st = os.fstat(fh)
+                    except OSError as error:
+                        if error.errno != errno.EBADF:
+                            raise
+                    else:
+                        if open_file_info.source_stat is not None:
+                            result = dict(open_file_info.source_stat)
+                            result['st_size'] = st.st_size
+                            return result
+                        return {key: getattr(st, key) for key in _STAT_KEYS}
+        fp = self._fusepath(path)
+        log.debug(fp)
+        st = self._stat_source(fp.source)
+        result = {key: getattr(st, key) for key in _STAT_KEYS}
 
         if (fp.is_track):
             # If it's one of the FlacTrackFS track paths,
             # Report the exact generated size so kernel reads cannot be truncated.
-            result['st_size'] = self.tracks.estimate_track_file_size(path, fp)
+            try:
+                result['st_size'] = self.tracks.estimate_track_file_size(path, fp)
+            except FlacSplitException as error:
+                raise FuseOSError(errno.EIO) from error
             # This is a workaround for a bug in FUSE that causes
             # the file to be reported as non-existent if the link count is 0.
             if result['st_nlink'] == 0:
@@ -101,7 +145,13 @@ class TrackFSOps(Operations):
         if flags & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             raise FuseOSError(errno.EROFS)
         fp = self._fusepath(path)
-        open_path = self.tracks.prepare_track(path, fp) if fp.is_track else path
+        if fp.is_track:
+            try:
+                open_path = self.tracks.prepare_track(path, fp)
+            except FlacSplitException as error:
+                raise FuseOSError(errno.EIO) from error
+        else:
+            open_path = path
         log.debug(f'file to open = "{open_path}"')
         try:
             fh = os.open(open_path, flags, *args, **pargs)
@@ -110,13 +160,26 @@ class TrackFSOps(Operations):
                 # The registry is keyed by the virtual path, not the scratch file.
                 self.tracks.release_track(path, fp)
             raise FuseOSError(error.errno or errno.EIO) from error
-        self._open_files[fh] = OpenFileInfo()
+        try:
+            source_stat = self._snapshot_source_stat(fp.source) if fp.is_track else None
+        except OSError as error:
+            try:
+                if fp.is_track:
+                    self.tracks.release_track(path, fp)
+            finally:
+                os.close(fh)
+            raise FuseOSError(error.errno or errno.EIO) from error
+        with self._open_files_lock:
+            self._open_files[fh] = OpenFileInfo(source_stat=source_stat)
         log.debug(f'opened file file to open = "{path}" with fh [{fh}]')
         return fh
 
     def read(self, path, size, offset, fh):
         log.info(f"read from [{fh}] {offset} until {offset + size}")
-        open_file_info = self._open_files[fh]
+        with self._open_files_lock:
+            open_file_info = self._open_files.get(fh)
+        if open_file_info is None:
+            raise FuseOSError(errno.EBADF)
         # make sure that only one concurrent read per file handle is possible
         with open_file_info.lock:
             if open_file_info.position != offset:
@@ -133,7 +196,10 @@ class TrackFSOps(Operations):
 
     def release(self, path, fh):
         log.info(f'release [{fh}] ({path})')
-        del self._open_files[fh]
+        with self._open_files_lock:
+            open_file_info = self._open_files.pop(fh, None)
+        if open_file_info is None:
+            return
         fp = self._fusepath(path)
         try:
             if fp.is_track:

@@ -1,2 +1,2 @@
 include Cargo.toml Cargo.lock
-include src/main.rs
+recursive-include src *.rs
