@@ -20,6 +20,9 @@ FUSEを使って、**1曲ずつの仮想ファイルとして見せる**ツー�
 ## フォークで変えた所
 * 英数字以外全部_に変換されてたのでUnicodeに対応した。  
 * flac1.5.0に対応してflac切り出しもマルチスレッドで処理。  
+* (`dev-rust`) Rust ネイティブ FUSE バックエンド (`--backend auto|rust|python`) を追加。Linux では既定の `auto` で `trackfs-plan mount` を使用し、対応 FLAC はオンデマンド `read_at()` により一時ファイル不要で配信、`notify_inval_inode` 通知、128 MiB トラックキャッシュ予算、Unicode および Shift-JIS / EUC-JP / ISO-2022-JP の CUE に対応。
+* (`dev-rust`) 永続 SQLite WAL サイズインデックス (`--index-db /var/lib/trackfs/index.sqlite3`) に対応。ソースおよびマウント先外の `0700` 専用ディレクトリに配置可能。
+* (`dev-rust`) Pure-Rust FLAC フレーム再利用 (`--reuse-frames`) に対応。外部 `flac` デコードサブプロセスなしで切り出し、WAVE / 8-bit / 16 サンプル未満のカットは自動でフォールバック。
   
 ## 使い方
 > [!NOTE]
@@ -38,13 +41,19 @@ apt-get -y purge build-essential git cmake doxygen mandoc
 apt-get clean
   
 # trackfsの依存インストール
-apt-get -y install python3 python3-pip fuse libfuse-dev
+# Rust ネイティブ FUSE バックエンドには fuse3 (fusermount3) が必要です（--backend python 互換には fuse / libfuse-dev を併用）
+apt-get -y install python3 python3-pip fuse3 fuse libfuse-dev
   
-# trackfsのインストール
+# trackfsのインストール (dev-rust ブランチ: trackfs + trackfs-plan をビルド)
+pip install git+https://github.com/letwir/trackfs.git@dev-rust
+# または通常ブランチ
 pip install git+https://github.com/letwir/trackfs/
 # or
 pipx install git+https://github.com/letwir/trackfs/
-pipx inject trackfs psutil  
+pipx inject trackfs psutil
+
+# trackfs-plan 単体のインストール (Rust CLI / ネイティブ FUSE ヘルパー)
+cargo install --git https://github.com/letwir/trackfs.git --branch dev-rust --locked trackfs-plan
 ```
 でインストールできます。
 
@@ -62,6 +71,12 @@ https://note.com/rily_cat/n/neefa6067afaa
 SRC=/mnt/NAS/Music/
 ## FUSEフォルダ
 OUT=/mnt/music/
+## サイズインデックス用ディレクトリ (ソース・マウント先外の 0700 専用ディレクトリ)
+INDEX_DIR=/var/lib/trackfs
+# allow_other を使うため /etc/fuse.conf に user_allow_other を有効化
+grep -qxF 'user_allow_other' /etc/fuse.conf || echo 'user_allow_other' | sudo tee -a /etc/fuse.conf
+# インデックス用ディレクトリ作成
+sudo install -d -m 0700 "$INDEX_DIR"
 # venv環境構築
 sudo mkdir -p /opt/trackfs
 sudo python -m venv /opt/trackfs/venv
@@ -73,7 +88,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/opt/trackfs/venv/bin/python /opt/trackfs/venv/bin/trackfs --root-allowed -t 25 $SRC $OUT
+ExecStart=/opt/trackfs/venv/bin/python /opt/trackfs/venv/bin/trackfs --root-allowed --index-db /var/lib/trackfs/index.sqlite3 --reuse-frames -t 25 $SRC $OUT
 User=root
 Group=root
 SyslogIdentifier=trackfs
@@ -92,6 +107,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable trackfs.service
 sudo systemctl restart trackfs.service
 ```
+
+`--index-db` にはソースやマウント先の外にある `0700` パーミッションのローカル専用ディレクトリを指定してください。非 root ユーザーで実行する場合も `/etc/fuse.conf` に `user_allow_other` が必要です。
 
 `trackfs` はアクティブな FUSE ファイルハンドルごとにファイル記述子を保持します。
 既定の soft limit（1024）で `EMFILE` にならないよう、同梱の drop-in は soft
@@ -210,6 +227,12 @@ Instead it is recommended to let `trackfs` run as a regular user. For that to wo
   Activate info-level logging
 * `-d`, `--debug`:
   Activate debug-level logging
+* `--backend {auto,rust,python}` (default: `auto`):
+  Select the FUSE backend. On Linux, `auto` uses the native Rust helper (`trackfs-plan mount`) when installed and falls back to Python otherwise; `rust` requires `trackfs-plan`; `python` forces the legacy Python FUSE backend
+* `--index-db DB`:
+  Opt-in persistent SQLite WAL exact-size index (for example `/var/lib/trackfs/index.sqlite3`) stored in a trusted local private (`0700`) directory outside both the source and mount trees
+* `--reuse-frames`:
+  Opt-in pure-Rust FLAC frame reuse without spawning external `flac` decode subprocesses (automatically falls back for WAVE, 8-bit audio, or cuts shorter than 16 samples)
 
 
 You can use `-h`, `--help` to get a list of all options. The image defaults to
@@ -245,7 +268,26 @@ In case the album has embedded pictures, the first picture will be available in 
 Manual Installation
 -------------------
 
-In case you want/have to run `trackfs` on some linux system without docker you can also install the python package `trackfs` manually. Please refer to the [homepage of the trackfs python package](https://pypi.org/project/trackfs/) for further information. 
+In case you want/have to run `trackfs` on some linux system without docker you can also install the python package `trackfs` manually. Please refer to the [homepage of the trackfs python package](https://pypi.org/project/trackfs/) for further information.
+
+To install the `dev-rust` branch directly from GitHub (requires a Rust toolchain to compile `trackfs-plan`, plus `fuse3` / `fusermount3` at runtime for the native Rust FUSE backend):
+
+```sh
+pip install git+https://github.com/letwir/trackfs.git@dev-rust
+```
+
+Or install the standalone `trackfs-plan` binary directly with Cargo:
+
+```sh
+cargo install --git https://github.com/letwir/trackfs.git --branch dev-rust --locked trackfs-plan
+```
+
+### Rust native FUSE architecture (`dev-rust`)
+
+* **Rust native FUSE backend (`--backend auto|rust|python`)**: On Linux, the default `auto` mode dispatches to `trackfs-plan mount` using `fuser` (`/dev/fuse` + `fusermount3`, no `libfuse-dev` compile-time headers required). Supported FLAC tracks are served on demand via `read_at()` with zero temporary files, kernel cache invalidation via `notify_inval_inode`, a 128 MiB track cache budget, and Unicode plus Shift-JIS / EUC-JP / ISO-2022-JP CUE sheet decoding. Passing `--backend python` retains the legacy `fusepy` (`libfuse.so.2`) backend.
+* **Persistent SQLite WAL size index (`--index-db`)**: Caches exact virtual track sizes in a local SQLite WAL database (e.g. `--index-db /var/lib/trackfs/index.sqlite3`) located in a private `0700` directory outside both the source library and the mount point.
+* **Pure-Rust FLAC frame reuse (`--reuse-frames`)**: Splices FLAC frames in pure Rust with zero external `flac` decode subprocesses, automatically falling back when handling WAVE inputs, 8-bit audio, or cuts shorter than 16 samples.
+* **Host FUSE configuration**: Enable `user_allow_other` in `/etc/fuse.conf` when mounting with `allow_other` (for example under `systemd` or non-root users).
 
 Building this checkout and development
 --------------------------------------

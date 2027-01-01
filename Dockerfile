@@ -13,10 +13,12 @@ COPY src ./src
 COPY trackfs ./trackfs
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/python -m pip install --no-cache-dir . \
+    && test -x /opt/venv/bin/trackfs \
+    && test -x /opt/venv/bin/trackfs-plan \
     && /opt/venv/bin/python -m pip uninstall -y pip setuptools
 
 FROM python:3.13-alpine AS runtime
-RUN apk add --no-cache fuse libogg libstdc++ \
+RUN apk add --no-cache fuse fuse3 libogg libstdc++ \
     && printf '\nuser_allow_other\n' >> /etc/fuse.conf \
     && chmod 666 /etc/passwd
 ENV PATH="/opt/venv/bin:${PATH}" \

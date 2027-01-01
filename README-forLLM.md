@@ -8,111 +8,82 @@
 §0 SCOPE
 Doc=repo説明≠agent-policy≠操作許可; PG=意味圧縮, ¬逐語復元.
 Codec=./POLYGLYPH.md; human=./README.md; facts→実装優先.
-Basis=code@930941a; VERSION=0.2.8(snapshot); 将来値→VERSION/pyproject.toml/source再照合.
-Fork=letwir/trackfs←andresch/trackfs; Linux FUSE RO filesystem; license→LICENSE.md(package classifier=LGPLv3+).
+Basis=code@2e03ea6(dev-rust); VERSION=0.2.8; 将来値→VERSION/Cargo.toml/pyproject.toml/source再照合.
+Fork=letwir/trackfs←andresch/trackfs; Linux FUSE RO filesystem; license→LICENSE.md(LGPL-3.0-or-later / LGPLv3+).
 Intent=1album/1audio+CUE→per-track virtual FLAC→Navidrome/Emby等の通常ファイル読取.
-¬永続split library; ¬zero-temp-space: mount上は仮想, 実変換出力はtemp領域を消費.
+¬永続split library; zero-copy(Rust VirtualFlacPlan)=supported FLACで`/tmp`書込0; WAVE/非対応FLAC/Python経路はbounded temp使用.
 
 §1 FLOW + MAP
-CLI trackfs=trackfs:main; python -m trackfs→trackfs/__main__.py→__init__.py.main.
-main→argparse→TrackFSOps→fusepy.FUSE(foreground,allow_other).
-trackfs/fuseops.py: TrackFSOps=dispatch/root mapping/getattr/open/read/release/readdir/readlink/statfs;
-  fh→OpenFileInfo(position,RLock); read=同一fh直列化; RO違反flags→EROFS;
-  open失敗→参照返却; release→参照返却∧fd close.
-trackfs/fusepath.py: Factory↔FusePath; vpath↔source+track-num; readdir→albumを曲一覧へ置換.
-trackfs/albuminfo.py: Mutagen metadata+embedded/external CUE; cached_property; get=LRU(5);
-  chardet→外部CUE decode; 不明encoding/parse失敗→警告∧CUE無視; 非audio→ValueError.
-trackfs/cuesheet.py: Lark grammar→CueSheet/Track/Time; CD frame=1/75秒; 整数Time=秒.
-trackfs/flactracks.py: TrackManager=registry/変換/参照/先読み/temp回収.
-pyproject.toml=package/deps/entrypoint; VERSION=版の単一源; setup.py=compat shim.
-Dockerfile+docker/build-flac.sh=runtime build; launcher.sh=UID passwd entry∧exec;
-Dockerfile.dev+.devcontainer/+dev-launcher.sh+tools.sh=開発補助.
+CLI `trackfs`=`trackfs:main`; `python -m trackfs`→`trackfs/__main__.py`→`__init__.py:main`.
+`trackfs/__init__.py`: thin launcher (`--backend {auto,rust,python}`, `--index-db`, `--reuse-frames`);
+  `auto`=Linux∧`trackfs-plan`有→Rust `trackfs-plan mount`, else Python `TrackFSOps` (`attr_timeout=0` iff `--index-db`∨`--reuse-frames`).
+Rust crate (`Cargo.toml`: `trackfs-plan 0.2.8`, `setuptools-rust`経由build):
+  `src/main.rs`: CLI dispatch (`trackfs-plan` 75Hz boundary planner, `index-init`, `index-put`, `splice`, `mount` / `MountConfig`).
+  `src/index.rs`: private local SQLite WAL measured-size index (`rusqlite 0.32.1` bundled, `0600` regular file/`nlink==1`, `WITHOUT ROWID`, `APPLICATION_ID=TRFS`, `trusted_schema=OFF`, `synchronous=FULL`, 250ms `BUSY_TIMEOUT`, concurrent `index-init` idempotent).
+  `src/splice.rs` + `src/splice/{format,decode,tests}.rs`: pure-Rust RFC 9639 FLAC boundary decoder & interior frame reuse (zero external `flac` subprocesses; fixed-block 16/24-bit mono/stereo; exit `3` fallback for 8-bit/variable-block/>2ch/<16-sample cuts).
+  `src/virtual_flac.rs`: zero-copy on-demand `VirtualFlacPlan::read_at()` (metadata prefix + verbatim boundary frames + interior `pread` pointers, zero `/tmp` writes for supported FLAC, JPEG/PNG picture wrapping).
+  `src/cue.rs`: pure-Rust CUE parser (UTF-8/UTF-16/Shift-JIS/EUC-JP/ISO-2022-JP/Windows-1252 via `encoding_rs`), exact Vorbis/CUE tag merge, `freshness_signature`.
+  `src/naming.rs`: `NamingConfig` NFC filename sanitization, reverse path parsing, symlink target rewriting.
+  `src/fuse_fs.rs`: `fuser 0.14` pure-Rust `/dev/fuse` + `fusermount3` (`abi-7-12`, zero `libfuse-dev` build headers), `notify_inval_inode`, generation-bound `open`/`read` (`SourceIdentity`), 128 MiB / 256-entry track cache, sidecar-aware virtual `mtime`, non-sticky transient I/O errors, 120s bounded WAVE/fallback `flac` encode.
+Python modules (`trackfs/`):
+  `trackfs/sizeindex.py`: `SizeIndex` per-thread RO SQLite reuse, `validate_index_path`, `resolve_helper`, `digest`.
+  `trackfs/albuminfo.py`: Mutagen + `cuesheet` parser, `freshness_signature` + `lru_cache(maxsize=256)` (`_get`).
+  `trackfs/cuesheet.py`: Lark grammar→`CueSheet`/`Track`/`Time` (CD frame=1/75s).
+  `trackfs/fusepath.py`: `Factory`↔`FusePath`, `readdir` album→track展開.
+  `trackfs/flactracks.py`: legacy Python `TrackManager` (1 GiB LRU/TTL cache, `MAX_PRELOAD_CHECKS=64`, `index_db`/`reuse_frames`対応).
+  `trackfs/fuseops.py`: legacy Python `TrackFSOps` (`OpenFileInfo` + `source_stat`, `EROFS` on write).
+Build/Deploy: `Cargo.toml`+`Cargo.lock`+`pyproject.toml`+`VERSION`+`setup.py`; `Dockerfile`+`docker/build-flac.sh`+`launcher.sh`; `Dockerfile.dev`+`dev-launcher.sh`+`tools.sh`.
 
 §2 INPUT → NAMESPACE → TAGS
-入力∈{FLAC+embedded CUESHEET tag,FLAC+external CUE,WAVE+external CUE}.
-外部候補={audio-path,audio-stem}×{.cue,.CUE}; CUE無し→通常ファイルとして公開;
-  unsupported/corrupt audio→ValueError可, silent fallback保証なし.
-既定album拡張regex=(?i:\.flac|\.wav); sourceの通常files/dirsも公開.
-曲名例=album.flac.#-#.001.Title.flac; index=3桁; separator=.#-#.; output=.flac.
-Unicode→NFC; title既定上限20文字; filename危険文字→_; 通常dot保持.
-title内separator→構成文字の置換でsource/track誤認防止; custom separatorにも適用;
-  all-dot separator例外→title dotも置換. filename sanitization≠metadata title変更.
-既定album隠蔽; -k→元albumも表示.
-Tags=album→CUE album補完→track上書き; multiline/ignore-regex除外;
-  ALBUMARTIST←ARTIST, ALBUM←TITLE (欠損時のみ);
-  TRACKTOTAL←曲数, COMPOSER←ARTIST (欠損∧ARTIST有り時).
-Art=embedded picture優先→album-stem.jpg/folder.jpg fallback;
-  FLAC1.5 embedded画像→明示MIME+dimensions, temp拡張子推測に依存しない.
-Symlink=通常link保持; root link→mount rootはdirectory;
-  source root内absolute target→mount内relative; 外部target/relative linkは保持;
-  external targetの到達性は環境依存, 自動host公開なし.
+入力∈{FLAC+embedded CUESHEET tag, FLAC+external CUE, WAVE+external CUE}.
+外部候補={audio-path, audio-stem}×{.cue,.CUE}; CUE無し→通常ファイル公開.
+既定album拡張regex=`(?i:\.flac|\.wav)`; source通常files/dirsも公開; `-k`無し時は元album隠蔽.
+曲名例=`album.flac.#-#.001.Title.flac`; index=3桁; separator=`.#-#.`; output=`.flac`.
+Unicode→NFC; title既定上限20文字; filename危険文字→`_`; title内separator構成文字置換(all-dot例外あり); sanitization≠metadata title変更.
+Tags=album→CUE album補完→track上書き; `CUESHEET`∧`--ignore-tags`(既定`CUE_TRACK.*`)除外;
+  `ALBUMARTIST`←`ARTIST`, `ALBUM`←`TITLE`(欠損時のみ); `TRACKTOTAL`←曲数.
+  `ARTIST->COMPOSER`合成なし (`COMPOSER`は明示tag/CUE `SONGWRITER`のみ); `REPLAYGAIN_TRACK_*`はalbum由来を除外しtrack固有のみ保持.
+Art=embedded `PICTURE`優先→`album-stem.jpg`/`folder.jpg` fallback (JPEG/PNG wrapping対応).
+Symlink=通常link保持; source root内absolute target→mount内relative; 外部target/relativeは保持.
 
 §3 CONVERSION + CONCURRENCY + BOUNDS
-FLAC=metaflac画像抽出; flac decode(skip/until) PIPE→flac encode(level0,CPU並列).
-WAVE=必要framesを中間WAVEへchunk copy→flac encode.
-subprocess=argv配列∧¬shell; decoder/encoder双方の失敗を検出;
-  output失敗∧画像/中間scratch→cleanup. tags quotingはargv生成との互換維持.
-registry key=virtual path; state∈{absent,announced(None),available(TrackInfo)}.
-TrackInfo={temp_file_path,ref_count,last_accessed,duration,size_bytes}; RLock保護;
-  Condition→同一曲の重複変換待機; 成功/失敗通知; ¬0.5秒polling.
-getattr.st_size=実生成FLACの正確なbytes; cold statでも変換し得る;
-  stat中は一時参照保持; 推定sizeへの変更⇒truncated read/range誤応答risk.
-TTL=max(60秒,2×duration); idle=LRU eviction対象, active(ref_count>0)は保護.
-Cache budget=1GiB(manager既定); 超過⇒idle LRUをTTL前でも削除;
-  active出力∪変換中scratchは一時超過可; ¬process/cgroup全メモリ上限.
-_cleanup=cache全体1 lazy daemon; 空なら終了; unlink+registry更新は参照取得とatomic;
-  unlink失敗→entry保持∧再試行. stale/failed release→参照underflow防止.
-Preload=連続readでoffsetから残り時間概算→既定half-duration時点;
-  ThreadPoolExecutor(2); path毎check集約; queued+running checks≤64;
-  acquired-referenceだけpublish; origin close中の抽出完了→next参照返却;
-  job失敗/submit失敗→reservation解除. ¬active変換数全体のhard cap.
-Limits≠CLI options: cache/queue値変更→TrackManagerと回帰testsを照合.
+Rust native (`src/fuse_fs.rs` + `src/virtual_flac.rs`):
+  Supported FLAC (fixed-block 16/24-bit mono/stereo, ≥16-sample cut)→`VirtualFlacPlan::read_at()` zero-copy `pread` (zero `/tmp` files).
+  WAVE / unsupported FLAC→120s bounded (`FALLBACK_ENCODE_TIMEOUT`) `flac` subprocess encode→bounded temp cache (`MAX_CACHED_TEMP_FILES=64`).
+  Track cache=`TRACK_CACHE_CAPACITY=256`, `MAX_TRACK_CACHE_BYTES=128 MiB`; `ALBUM_CACHE_CAPACITY=256`.
+  Freshness & consistency: sidecar-aware virtual `mtime`; `freshness_signature`変化時 `notify_inval_inode` (`INVAL_QUEUE_CAPACITY=256`);
+  `open`/`read`は`SourceIdentity` (size/mtime_ns等) generation-bound検証; transient I/O errorはnon-sticky (cache汚染しない).
+  `--index-db`: SQLite WAL (`0600`, source/mount外) へ実測size記録・再利用.
+Python legacy (`trackfs/flactracks.py`):
+  `TrackManager`: `RLock`+`Condition`待機; `DEFAULT_CACHE_MAX_BYTES=1 GiB`; `TTL=max(60s, 2×duration)`;
+  Preload=`ThreadPoolExecutor(2)`, `MAX_PRELOAD_CHECKS=64`; active (`ref_count>0`) 保護; lazy cleanup daemon.
 
 §4 RUN + DEPLOY
-Runtime=Python≥3.8; deps={mutagen,fusepy,Lark,chardet,psutil};
-  native={FUSE/libfuse,flac,metaflac}; Docker=Python3.13-Alpine+FLAC1.5.0.
-CLI syntax=trackfs [options] SOURCE MOUNT; flags:
-  -s/--separator; -e/--extension(regex); -i/--ignore-tags(default CUE_TRACK.*|COMMENT);
-  -k/--keep-album; -t/--title-length; --root-allowed; -v/--verbose; -d/--debug.
-root既定拒否; 非root推奨(read source/write mount); allow_other→FUSE設定確認.
-Docker=multi-stage: FLAC build+app venv→runtime; compiler/git/docs build tools非同梱;
-  CMD=-t 256 /src /dst; args指定⇒CMD全置換, source/mountも指定.
-Compose=local checkout build; env必須={TRACKFS_UID,TRACKFS_GID,SRC_PATH,DST_PATH};
-  source RO, destination rshared, /dev/fuse, SYS_ADMIN, apparmor:unconfined, network_mode:none.
-  symlinks override→SRC_ROOTを狭いlibrary親としてRO同経路bind; ¬host /公開.
-systemd/trackfs.service.d/limits.conf→LimitNOFILE=65536:524288;
-  理由=active FUSE handle毎fd保持; mount依存/UID/GIDは導入先で設定.
-Container/LXC bind共有時: consumer停止→host TrackFS再起動→mount正常確認→consumer起動;
-  hostだけ再mount⇒旧FUSE bind残存可; ENOTCONNなら両namespaceのfindmnt MAJ:MIN比較;
-  shared設定単独≠再mount追従保証. 運用変更/再起動は別途許可と影響確認.
-Observe={RSS,threads,FD,encoder children,tmp容量,cgroup anon/file/shmem/inactive_file,scan進捗/errors};
-  fileにはtmpfs含む; inactive_file多量≠Python leak; reclaim実証なしで安全断定しない.
-  watcher巡回≠正式scan; scan開始/進捗/完了ログとskip/errorを照合.
+Runtime=Linux (native Rust `fuser 0.14` `/dev/fuse` + `fusermount3` for `AutoUnmount`; zero `libfuse-dev` build headers) + Python≥3.8 (`mutagen`, `fusepy`, `Lark`, `chardet`, `psutil` for launcher/Python fallback); external `flac`/`metaflac` for WAVE/fallback.
+CLI=`trackfs [options] SOURCE MOUNT`; flags:
+  `-s/--separator`; `-e/--extension`; `-i/--ignore-tags` (default `CUE_TRACK.*`);
+  `-k/--keep-album`; `-t/--title-length` (default `20`); `--root-allowed`;
+  `--index-db DB`; `--reuse-frames`; `--backend {auto,rust,python}`; `-v/--verbose`; `-d/--debug`.
+  (`trackfs-plan mount` also supports `--no-allow-other`).
+Docker (`Dockerfile`): multi-stage (`flac-builder` FLAC 1.5.0 + `app-builder` `cargo`/`rust` + `runtime` Alpine with `fuse`/`libogg`/`libstdc++`; runtime環境でnative `AutoUnmount`使用時は`fuse3`+`fuse`構成を確認).
+Compose: `TRACKFS_UID`, `TRACKFS_GID`, `SRC_PATH`, `DST_PATH`; source RO, dst `rshared`, `/dev/fuse`, `SYS_ADMIN`, `apparmor:unconfined`, `network_mode:none`.
+systemd: `LimitNOFILE=65536:524288`. Container/LXC bind共有時: consumer停止→TrackFS再起動→mount確認→consumer起動.
 
 §5 VALIDATE + CHANGE GUIDE
-Tests=unittest; tests/test_{regressions,title_lookup,pr3_integration,pr3_latest}.py→
-  Time/metadata/Unicode/曖昧title/symlink/RO/exact-size/converter failure;
-  test_preload_lifecycle.py→close/prepare race;
-  test_track_scheduling.py→Condition成功/失敗wake,check集約/上限/reservation回収;
-  test_cache_budget.py→LRU/active保護/300 releases/単一worker/expiry/unlink retry;
-  test_fuse_smoke.py→一時library/mountでFLAC/WAVE/links/整合性; opt-in.
+Rust tests (`cargo test --locked`): `src/splice/tests.rs`, `src/cue.rs`, `src/naming.rs`, `src/index.rs`, `src/virtual_flac.rs`, `src/fuse_fs.rs`, `src/main.rs`.
+Python tests:
+  `test_sizeindex.py` (RO SQLite/path validation/freshness/failure paths),
+  `test_flac_precision.py` (sample-exact cuts, metadata/tag merge, `COMPOSER`/`REPLAYGAIN_TRACK_*`),
+  `test_fuse_smoke.py` (opt-in `TRACKFS_FUSE_SMOKE=1`: Rust+Python backends, FLAC/WAVE/links),
+  `test_{regressions,title_lookup,pr3_integration,pr3_latest,preload_lifecycle,track_scheduling,cache_budget}.py`.
 
 ```sh
-python -m pip install .
+cargo test --locked
 python -m unittest discover -s tests -v
 # FUSE mount権限 + flac/metaflac + fusermount(3)が必要; production mountは不使用
-TRACKFS_FUSE_SMOKE=1 python -m unittest discover -s tests -v
-python -m pip install build
-python -m build
+TRACKFS_FUSE_SMOKE=1 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-CI=.github/workflows/validate.yml (pull_request/workflow_dispatch):
-  Python3.8/3.13 tests→sdist/wheel→checkout外installed CLI;
-  Compose config→runtime/dev Docker build→temporary FUSE smoke;
-  push単独≠このvalidation実行済み保証. release automation→同directory他workflow参照.
-変更入口: naming→fusepath+title tests; tags/CUE→albuminfo/cuesheet+metadata tests;
-  latency/cache/race→flactracks+scheduling/cache/preload tests;
-  filesystem/handle→fuseops+RO/symlink/smoke tests; image→Dockerfiles/launchers/Compose+CI.
-Invariant=RO source∧正確size∧参照均衡∧active保護∧bounded idle/queue∧source一意mapping;
-  ¬既存tags/Unicodeを圧縮文だけで推測変更; 実装/人間README/codecは更新時相互照合.
-この文書は設計map; host固有path/LXC ID/認証情報/一時監視値/完走主張を永続仕様にしない.
+CI=.github/workflows/validate.yml: Python 3.8/3.13 tests→sdist/wheel→installed CLI→Compose config→Docker build+smoke.
+Invariant=RO source∧正確size∧SourceIdentity generation整合∧non-sticky transient error∧bounded cache/encode∧no host-specific paths/LXC IDs/credentials/ephemeral measurements.
+この文書は設計map; 変更時は実装/`README.md`/`POLYGLYPH.md`と相互照合.
